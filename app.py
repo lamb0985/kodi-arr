@@ -16,7 +16,7 @@ AUTH = os.getenv("REQUIRE_AUTH", "True").lower() == "true"
 USER = os.getenv("AUTH_USER", "admin")
 PASSWORD = os.getenv("AUTH_PSWD", "admin")
 DEFAULT = {"kodi_url": "", "kodi_user": "", "kodi_password": "", "notification_url": "",
-           "timeout": 600, "debounce": 10, "allow_global_clean": False, "sources": {}}
+           "timeout": 600, "debounce": 10, "allow_global_clean": True, "sources": {}}
 log = logging.getLogger("kodi-arr")
 log.setLevel(logging.INFO)
 handler = RotatingFileHandler(ROOT / "logs" / "kodi-arr.log", maxBytes=2000000, backupCount=3)
@@ -194,7 +194,40 @@ class Kodi:
             time.sleep(1)
         raise TimeoutError("Kodi did not become idle")
 
-    def operate(self, library, action, directory):
+    def verify_clean_sources(self, library):
+        # Check from Kodi itself, so path substitution and remote mounts are honored.
+        media = "music" if library == "AudioLibrary" else "video"
+        roots = {p for s in self.cfg["sources"].values()
+                 if (s["type"] == "lidarr") == (media == "music")
+                 for p in s["mappings"].values()}
+        try:
+            result = self.rpc("Files.GetSources", {"media":media})
+            sources = result.get("sources")
+            if not isinstance(sources,list) or not sources:
+                raise RuntimeError("Kodi returned no configured sources")
+            for source in sources:
+                path = source.get("file")
+                if not isinstance(path,str) or not path:
+                    raise RuntimeError("Kodi returned an invalid source path")
+                roots.add(path)
+        except Exception as e:
+            log.warning("Clean blocked: cannot enumerate Kodi %s sources (%s)",media,type(e).__name__)
+            raise RuntimeError("Clean blocked: cannot enumerate Kodi "+media+" sources") from e
+        for root in sorted(roots):
+            # A successful but empty listing could be an unmounted filesystem.
+            # Fail closed, even for an intentionally empty root.
+            safe = re.sub(r"(://)[^/]*@",r"\1[redacted]@",root)
+            try:
+                listing = self.rpc("Files.GetDirectory", {"directory":root,"media":"files","limits":{"start":0,"end":1}})
+                if not isinstance(listing.get("files"),list) or not listing["files"]:
+                    raise RuntimeError("Empty or invalid directory listing")
+            except Exception as e:
+                log.warning("Clean blocked: source unavailable or empty: %s (%s)",safe,type(e).__name__)
+                raise RuntimeError("Clean blocked: source unavailable or empty: "+safe) from e
+            log.info("Clean preflight verified source listing: %s",safe)
+        log.info("Clean preflight passed: %s %s roots",len(roots),media)
+
+    def operate(self, library, action, directory, content=None):
         self.wait_idle()
         # Drain earlier notifications before submitting this operation.
         self.ws.settimeout(0.1)
@@ -208,7 +241,12 @@ class Kodi:
         if directory and (action == "Scan" or library == "VideoLibrary"):
             params["directory"] = directory
         if action == "Clean" and (not directory or library == "AudioLibrary") and not self.cfg["allow_global_clean"]:
-            raise RuntimeError("Global cleaning disabled; enable explicitly after validating media sources")
+            raise RuntimeError("Global cleaning disabled in Settings")
+        if action == "Clean":
+            self.verify_clean_sources(library)
+            self.wait_idle()
+            if library == "VideoLibrary" and directory and content:
+                params["content"] = content
         log.info("Kodi %s.%s %s", library, action, directory)
         if self.rpc(library + "." + action, params) != "OK":
             raise RuntimeError("Kodi did not acknowledge operation")
@@ -290,7 +328,16 @@ def process(job, cfg):
                 if missing:
                     raise RuntimeError("Replacement not indexed: " + str(missing))
         if kind in ("clean","refresh"):
-            k.operate(library,"Clean",directory)
+            family = cfg["sources"].get(job["source"],{}).get("type")
+            content = {"radarr":"movies","sonarr":"tvshows"}.get(family)
+            if library == "VideoLibrary" and directory and not content:
+                families = {s["type"] for s in cfg["sources"].values() if s["type"] != "lidarr"
+                            for root in s["mappings"].values()
+                            if directory.rstrip("/") == root.rstrip("/") or directory.startswith(root.rstrip("/")+"/")}
+                if len(families) != 1:
+                    raise RuntimeError("Cannot determine video content type for targeted clean")
+                content = {"radarr":"movies","sonarr":"tvshows"}[families.pop()]
+            k.operate(library,"Clean",directory,content)
         if kind == "refresh":
             new = k.records(library,directory)
             k.restore(library,old,new)

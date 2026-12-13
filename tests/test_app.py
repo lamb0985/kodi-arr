@@ -60,4 +60,46 @@ class Tests(unittest.TestCase):
         from app import log
         self.assertTrue(any(isinstance(h,logging.StreamHandler) and h.stream is sys.stdout for h in log.handlers))
 
+    def test_clean_default(self):
+        from app import DEFAULT
+        self.assertIs(DEFAULT["allow_global_clean"], True)
+
+    def test_clean_preflight(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi({**DEFAULT,"sources":{"radarr4k":self.source}})
+        k.rpc=Mock(side_effect=[{"sources":[{"file":"nfs://host/media/other"}]},{"files":[{"file":"a"}]},{"files":[{"file":"b"}]}])
+        try:
+            k.verify_clean_sources("VideoLibrary")
+            self.assertEqual(k.rpc.call_count,3)
+        finally:
+            k.close()
+
+    def test_clean_blocked_on_empty_source(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi({**DEFAULT,"sources":{"radarr4k":self.source}})
+        k.rpc=Mock(side_effect=[{"sources":[{"file":"nfs://host/media/4k"}]},{"files":[]}])
+        k.wait_idle=Mock()
+        k.ws=Mock()
+        import websocket
+        k.ws.recv.side_effect=websocket.WebSocketTimeoutException()
+        try:
+            with self.assertRaisesRegex(RuntimeError,"Clean blocked"):
+                k.operate("VideoLibrary","Clean","")
+            self.assertEqual(k.rpc.call_count,2)
+        finally:
+            k.close()
+
+    def test_clean_blocked_on_missing_sources(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi(DEFAULT)
+        k.rpc=Mock(return_value={"sources":[]})
+        try:
+            with self.assertRaisesRegex(RuntimeError,"cannot enumerate"):
+                k.verify_clean_sources("AudioLibrary")
+        finally:
+            k.close()
+
 if __name__=="__main__": unittest.main()

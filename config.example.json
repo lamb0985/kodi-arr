@@ -5,7 +5,7 @@
   "notification_url": "ws://192.168.1.15:9090/jsonrpc",
   "timeout": 600,
   "debounce": 10,
-  "allow_global_clean": false,
+  "allow_global_clean": true,
   "sources": {
     "radarr": {
       "type": "radarr",
