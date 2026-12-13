@@ -25,6 +25,12 @@ Existing JSON settings load into the form automatically. Advanced JSON import/ex
 
 Startup, worker status, one-minute idle heartbeats, settings saves, webhook requests, connection tests and job transitions are written to Docker stdout and the rotating file under /config/logs/kodi-arr.log. In Unraid open the container's Logs window; the WebUI Logs tab shows the persistent application log. Credentials and request bodies are not included in request diagnostics.
 
+## Automatic webhook provisioning
+
+In Settings, enter each Arr URL and API key (Arr Settings → General → Security), and a kodi-arr base URL reachable from Arr. Save settings. Test Arr / Detect Roots discovers media paths; complete their Kodi mappings and save again. Detect Existing Webhook checks for an exact URL or managed name match. Create / Update Webhook fetches the live schema, tests delivery and creates or updates the matching connection. Configure All Webhooks repeats this for each instance. Test Webhook and Remove Webhook are available separately. Only matching Webhook implementations are changed; unrelated notification connections are untouched. Multiple matches block changes. Credentials are taken from Docker environment variables. API keys are stored in the protected config file. The default provisioning mode enables import only; select the full trigger option after validation. Existing manual configuration remains supported.
+
+Upgrade deletion events register persistent pending notices without cleaning; playback state is captured by the existing refresh worker before its scan. Manual interaction events register attention notices without maintenance. Matching imports clear notices; uncorrelated notices remain until dismissed. Pending notices do not expire automatically.
+
 ## Arr setup
 
 Repeat these steps in **each** Radarr, Sonarr and Lidarr instance. No custom scripts, Docker socket access or additional Arr volume mounts are needed.
@@ -69,7 +75,7 @@ These are examples, not mandatory container names. The endpoint suffix must exac
 | On Rename | No | Yes | Scan, then clean |
 | On Movie Delete | No | Yes | Clean if media deleted |
 | On Movie File Delete | No | Yes | Clean |
-| On Movie File Delete For Upgrade | No | No | Deferred to upgrade event |
+| On Movie File Delete For Upgrade | No | Yes | Register pending upgrade; no cleaning |
 | On Grab | No | No | No media imported yet |
 | On Movie Added | No | No | Not a media import |
 | On Health Issue / Restored | No | No | Not library maintenance |
@@ -86,7 +92,7 @@ These are examples, not mandatory container names. The endpoint suffix must exac
 | On Rename | No | Yes | Scan, then clean |
 | On Series Delete | No | Yes | Clean if media deleted |
 | On Episode File Delete | No | Yes | Clean |
-| On Episode File Delete For Upgrade | No | No | Deferred to upgrade event |
+| On Episode File Delete For Upgrade | No | Yes | Register pending upgrade; no cleaning |
 | On Import Complete (if offered) | No | No | Avoid redundant import notifications |
 | On Grab | No | No | No media imported yet |
 | On Series Added | No | No | Not a media import |
@@ -105,7 +111,7 @@ These are examples, not mandatory container names. The endpoint suffix must exac
 | On Artist Delete | No | Yes | Global audio clean if media deleted |
 | On Album Delete | No | Yes | Global audio clean if media deleted |
 | On Track File Delete | No | Yes | Global audio clean |
-| On Track File Delete For Upgrade | No | No | Deferred to upgrade event |
+| On Track File Delete For Upgrade | No | Yes | Register pending upgrade; no cleaning |
 | On Track Retag | No | No | Not a forced metadata refresh |
 | On Grab / Release Grab | No | No | No media imported yet |
 | On Artist Added | No | No | Not a media import |
@@ -147,6 +153,8 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Automatic Arr webhook provisioning, root discovery, pending upgrade and manual interaction notices.
 
 - Added contextual maintenance help and detailed per-application webhook setup and notification trigger tables.
 

@@ -45,6 +45,7 @@ def init():
           state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
           due REAL NOT NULL, created REAL NOT NULL, detail TEXT NOT NULL DEFAULT '',
           snapshot TEXT NOT NULL DEFAULT '[]')""")
+        c.execute("""CREATE TABLE IF NOT EXISTS notices (source TEXT NOT NULL, media TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(source,media,kind))""")
 
 @app.before_request
 def authenticate():
@@ -62,6 +63,18 @@ def request_log(response):
     if request.method != "GET" or response.status_code >= 400:
         log.info("HTTP %s %s -> %s", request.method, request.path, response.status_code)
     return response
+
+def media_key(payload, source):
+    entity = payload.get({"radarr":"movie","sonarr":"series","lidarr":"artist"}[source["type"]]) or {}
+    if not isinstance(entity,dict):
+        return ""
+    path = entity.get("folderPath") or entity.get("path")
+    return path.rstrip("/") if isinstance(path,str) and path else ""
+
+def notice(source, key, kind, detail):
+    with db() as c:
+        c.execute("INSERT INTO notices(source,media,kind,detail,created) VALUES(?,?,?,?,?) ON CONFLICT(source,media,kind) DO UPDATE SET detail=excluded.detail,created=excluded.created",
+                  (source,key,kind,detail,time.time()))
 
 def translate(path, source):
     if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
@@ -150,11 +163,26 @@ def webhook(source):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(error="Expected a JSON object"), 400
+    event = str(data.get("eventType","")).lower()
+    reason = str(data.get("deleteReason",data.get("reason",""))).lower()
+    key = media_key(data,s)
+    if event in ("manualinteractionrequired","manualinteraction"):
+        detail = str(data.get("message") or data.get("reason") or "Arr requires manual intervention")[:1000]
+        notice(source,key or str(data.get("downloadId") or "unknown"),"attention",detail)
+        log.warning("Manual interaction required: source=%s",source)
+        return jsonify(accepted=True,jobs=[]),200
+    if event.endswith("delete") and (reason == "upgrade" or data.get("isUpgrade") is True):
+        notice(source,key or "unknown","upgrade","Awaiting replacement import; no cleaning queued")
+        log.info("Upgrade deletion deferred: source=%s",source)
+        return jsonify(accepted=True,jobs=[]),200
     try:
         jobs = normalize(data, s)
         ids = [enqueue(source, *job, cfg["debounce"]) for job in jobs]
     except (ValueError, KeyError, TypeError) as e:
         return jsonify(error=str(e)), 422
+    if ids and key and event in ("download","importcomplete","albumdownload"):
+        with db() as c:
+            c.execute("DELETE FROM notices WHERE source=? AND media=?",(source,key))
     log.info("Webhook %s %s queued=%s", source, data.get("eventType"), ids)
     return jsonify(accepted=True, jobs=ids), 202 if ids else 200
 
@@ -410,7 +438,9 @@ def status():
     with db() as c:
         rows = [dict(r) for r in c.execute("SELECT id,source,library,kind,directory,state,attempts,detail,created FROM jobs ORDER BY id DESC LIMIT 200")]
     cfg = config()
-    return jsonify(jobs=rows, configured=bool(cfg["kodi_url"] and cfg["notification_url"]), sources=list(cfg["sources"]))
+    with db() as c:
+        notices=[dict(r) for r in c.execute("SELECT * FROM notices ORDER BY created DESC LIMIT 200")]
+    return jsonify(jobs=rows, notices=notices, configured=bool(cfg["kodi_url"] and cfg["notification_url"]), sources=list(cfg["sources"]))
 
 @app.get("/api/settings")
 def get_settings():
@@ -440,6 +470,11 @@ def put_settings():
         for name,s in cfg["sources"].items():
             if not re.fullmatch(r"[A-Za-z0-9_-]+",name) or not isinstance(s,dict) or s["type"] not in ("radarr","sonarr","lidarr") or not isinstance(s["mappings"],dict) or not s["mappings"]:
                 raise ValueError("Invalid source")
+            if not isinstance(s.get("arr_url",""),str) or not isinstance(s.get("arr_api_key",""),str) or not isinstance(s.get("webhook_base",""),str):
+                raise ValueError("Invalid Arr connection fields")
+            for url in (s.get("arr_url",""),s.get("webhook_base","")):
+                if url:
+                    checked_url(url)
             for old,new in s["mappings"].items():
                 if not isinstance(new,str) or not old.startswith("/") or ".." in old.split("/") or not new.startswith(("nfs://","smb://","/")) or ".." in unquote(new).split("/"):
                     raise ValueError("Invalid mapping")
@@ -481,6 +516,123 @@ def test_kodi():
         return jsonify(error="Kodi connection failed ("+type(e).__name__+"). Check HTTP/WebSocket URLs, published ports, credentials and remote control settings."),503
     finally:
         k.close()
+
+
+# Arr provisioning is explicit and operates only on a saved source.
+def checked_url(value):
+    u=urlsplit(value)
+    if u.scheme not in ("http","https") or not u.hostname or u.username or u.password or u.query or u.fragment:
+        raise ValueError("Enter an HTTP(S) URL without embedded credentials, query or fragment")
+    _=u.port
+    return value.rstrip("/")
+
+def arr_request(source, method, path, payload=None):
+    base=checked_url(source.get("arr_url",""))
+    key=source.get("arr_api_key","")
+    if not key:
+        raise ValueError("Arr API key required")
+    version="v1" if source["type"]=="lidarr" else "v3"
+    response=requests.request(method,base+"/api/"+version+path,headers={"X-Api-Key":key},json=payload,timeout=20,allow_redirects=False)
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError("Arr API "+method+" "+path+" returned HTTP "+str(response.status_code))
+    return response.json() if response.content else None
+
+TRIGGERS={"onDownload","onUpgrade","onRename","onMovieDelete","onMovieFileDelete","onMovieFileDeleteForUpgrade",
+          "onSeriesDelete","onEpisodeFileDelete","onEpisodeFileDeleteForUpgrade","onArtistDelete","onAlbumDelete",
+          "onTrackFileDelete","onTrackFileDeleteForUpgrade","onManualInteractionRequired"}
+
+def webhook_payload(schema,name,url,full=False):
+    import copy
+    p=copy.deepcopy(schema)
+    p.pop("id",None)
+    p["name"]="kodi-arr: "+name
+    fields={str(x.get("name","")).lower():x for x in p.get("fields",[])}
+    if "url" not in fields:
+        raise ValueError("Arr webhook schema has no URL field")
+    fields["url"]["value"]=url
+    if "method" in fields:
+        options=fields["method"].get("selectOptions") or []
+        post=next((x for x in options if str(x.get("name","")).lower()=="post"),None)
+        if post is not None:
+            fields["method"]["value"]=post["value"]
+        elif str(fields["method"].get("value","")).lower()!="post":
+            raise ValueError("Cannot verify POST method from Arr schema")
+    if AUTH and not {"username","password"} <= fields.keys():
+        raise ValueError("Arr webhook schema does not support Basic Auth")
+    for field,value in (("username",USER if AUTH else ""),("password",PASSWORD if AUTH else "")):
+        if field in fields:
+            fields[field]["value"]=value
+    for k,v in list(p.items()):
+        if k.startswith("on") and isinstance(v,bool):
+            support="supports"+k[2:]
+            if support in p and not p[support]:
+                p[k]=False
+            else:
+                p[k]=k in (TRIGGERS if full else {"onDownload"})
+    return p
+
+def webhook_matches(items,name,url):
+    matches=[]
+    for item in items:
+        if str(item.get("implementation","")).lower()!="webhook":
+            continue
+        old=next((x.get("value") for x in item.get("fields",[]) if str(x.get("name","")).lower()=="url"),None)
+        if old==url or item.get("name")=="kodi-arr: "+name:
+            matches.append(item)
+    if len(matches)>1:
+        raise ValueError("Multiple matching webhook connections; resolve duplicates in Arr first")
+    return matches[0] if matches else None
+
+@app.post("/api/arr/<source>/<action>")
+def arr_manage(source,action):
+    s=config()["sources"].get(source)
+    if not s:
+        return jsonify(error="Save the Arr instance first"),404
+    try:
+        status=arr_request(s,"GET","/system/status")
+        if str(status.get("appName","")).lower()!=s["type"]:
+            raise ValueError("Arr application type could not be verified")
+        if action=="test":
+            roots=arr_request(s,"GET","/rootfolder")
+            return jsonify(connected=True,roots=[x.get("path") for x in roots if x.get("path")])
+        url=checked_url(s.get("webhook_base",""))+"/webhook/"+source
+        items=arr_request(s,"GET","/notification")
+        existing=webhook_matches(items,source,url)
+        if action=="status":
+            return jsonify(configured=bool(existing),id=existing.get("id") if existing else None)
+        if action=="remove":
+            if not existing:
+                return jsonify(removed=False)
+            arr_request(s,"DELETE","/notification/"+str(int(existing["id"])))
+            return jsonify(removed=True)
+        if action not in ("configure","webhook-test"):
+            return jsonify(error="Unknown action"),404
+        schemas=arr_request(s,"GET","/notification/schema")
+        schema=next((x for x in schemas if str(x.get("implementation","")).lower()=="webhook"),None)
+        if not schema:
+            raise ValueError("No Webhook implementation returned by Arr")
+        full=(request.get_json(silent=True) or {}).get("full") is True
+        payload=webhook_payload(schema,source,url,full)
+        arr_request(s,"POST","/notification/test",payload)
+        if action=="webhook-test":
+            return jsonify(tested=True)
+        if existing:
+            payload["id"]=existing["id"]
+            arr_request(s,"PUT","/notification/"+str(int(existing["id"])),payload)
+        else:
+            arr_request(s,"POST","/notification",payload)
+        log.info("Arr webhook configured: source=%s full=%s",source,full)
+        return jsonify(configured=True,updated=bool(existing),triggers=[k for k,v in payload.items() if k.startswith("on") and v is True])
+    except (ValueError,RuntimeError,KeyError,TypeError,requests.RequestException) as e:
+        log.warning("Arr management failed: source=%s action=%s type=%s",source,action,type(e).__name__)
+        return jsonify(error=str(e) if isinstance(e,(ValueError,RuntimeError)) else "Arr request failed; check URL, key and connectivity"),400
+
+@app.post("/api/notices/dismiss")
+def dismiss_notice():
+    data=request.get_json(silent=True) or {}
+    with db() as c:
+        c.execute("DELETE FROM notices WHERE source=? AND media=? AND kind=?",(data.get("source"),data.get("media"),data.get("kind")))
+    return jsonify(dismissed=True)
 
 @app.get("/api/logs")
 def logs():

@@ -102,4 +102,23 @@ class Tests(unittest.TestCase):
         finally:
             k.close()
 
+    def test_webhook_schema(self):
+        from app import webhook_payload
+        schema={"implementation":"Webhook","onDownload":False,"onUpgrade":False,"onManualInteractionRequired":False,"onGrab":True,"fields":[{"name":"url"},{"name":"username"},{"name":"password"},{"name":"method","selectOptions":[{"name":"POST","value":1}]}]}
+        p=webhook_payload(schema,"radarr","http://host/webhook/radarr",True)
+        self.assertTrue(p["onDownload"])
+        self.assertTrue(p["onManualInteractionRequired"])
+        self.assertFalse(p["onGrab"])
+        self.assertEqual(p["fields"][3]["value"],1)
+    def test_duplicate_webhook(self):
+        from app import webhook_matches
+        item={"implementation":"Webhook","name":"kodi-arr: radarr"}
+        with self.assertRaises(ValueError):
+            webhook_matches([item,item],"radarr","http://host")
+    def test_notice(self):
+        from app import notice
+        notice("radarr","/movie","upgrade","waiting")
+        with db() as c:
+            self.assertEqual(c.execute("SELECT kind FROM notices WHERE source='radarr'").fetchone()[0],"upgrade")
+
 if __name__=="__main__": unittest.main()
