@@ -27,7 +27,106 @@ Startup, worker status, one-minute idle heartbeats, settings saves, webhook requ
 
 ## Arr setup
 
-In Settings > Connect > Webhook set URL to http://YOUR-SERVER:18790/webhook/radarr (or a configured source name such as radarr4k, radarr3d, sonarr, lidarr). Supply the WebUI Basic Auth credentials. Enable import, upgrade, rename and applicable deletion events. Disable file-deletion-for-upgrade events, grabs and health events. Disable native Kodi update/clean once the replacement is validated. Multiple source names of each application type are supported. Map Arr container paths to exact Kodi source paths. No custom scripts or new Arr volume mounts required.
+Repeat these steps in **each** Radarr, Sonarr and Lidarr instance. No custom scripts, Docker socket access or additional Arr volume mounts are needed.
+
+1. In kodi-arr Settings, add the instance, select its application type and map its Arr media paths to the paths stored in Kodi. Save the configuration.
+2. In the Arr application, open **Settings → Connect → + → Webhook**.
+3. Enter the following connection details.
+
+| Field | Value |
+| --- | --- |
+| Name | kodi-arr |
+| URL | Copy the instance's generated URL from kodi-arr Settings |
+| Method (if displayed) | POST |
+| Username | Your kodi-arr Docker `AUTH_USER` |
+| Password | Your kodi-arr Docker `AUTH_PSWD` |
+
+If `REQUIRE_AUTH=False`, leave the webhook credentials empty. Do not use Kodi's own credentials here. Use an address reachable from the Arr container; if the copied browser URL is not reachable, substitute the kodi-arr server's LAN address or reachable Docker hostname.
+
+### Example instance URLs
+
+These are examples, not mandatory container names. The endpoint suffix must exactly match the configured instance identifier (case-sensitive). Each instance needs its own Connect entry.
+
+| Instance | URL |
+| --- | --- |
+| Radarr | `http://YOUR-SERVER:18790/webhook/radarr` |
+| Radarr 4K | `http://YOUR-SERVER:18790/webhook/radarr4k` |
+| Radarr 3D | `http://YOUR-SERVER:18790/webhook/radarr3d` |
+| Sonarr | `http://YOUR-SERVER:18790/webhook/sonarr` |
+| Sonarr Anime | `http://YOUR-SERVER:18790/webhook/sonarranime` |
+| Lidarr | `http://YOUR-SERVER:18790/webhook/lidarr` |
+
+### Notification triggers
+
+**Initial testing:** enable only the import trigger. **Normal operation:** after testing cleanup and watch-state preservation against a backup, enable the additional triggers marked Yes below. Leave other triggers disabled. Labels and available options vary by Arr version; enable only the corresponding options actually offered by your Webhook integration.
+
+#### Radarr (including 4K and 3D instances)
+
+| Notification trigger | Enable initially | After validation | Kodi-arr operation |
+| --- | --- | --- | --- |
+| On Import (or On File Import) | Yes | Yes | Scan movie directory |
+| On Upgrade (or On File Upgrade) | No | Yes | Scan, then clean |
+| On Rename | No | Yes | Scan, then clean |
+| On Movie Delete | No | Yes | Clean if media deleted |
+| On Movie File Delete | No | Yes | Clean |
+| On Movie File Delete For Upgrade | No | No | Deferred to upgrade event |
+| On Grab | No | No | No media imported yet |
+| On Movie Added | No | No | Not a media import |
+| On Health Issue / Restored | No | No | Not library maintenance |
+| On Application Update | No | No | Not library maintenance |
+
+[Radarr Connect documentation](https://wiki.servarr.com/radarr/settings#connect)
+
+#### Sonarr (including Anime instances)
+
+| Notification trigger | Enable initially | After validation | Kodi-arr operation |
+| --- | --- | --- | --- |
+| On Import (or On File Import) | Yes | Yes | Scan series directory |
+| On Upgrade (or On File Upgrade) | No | Yes | Scan, then clean |
+| On Rename | No | Yes | Scan, then clean |
+| On Series Delete | No | Yes | Clean if media deleted |
+| On Episode File Delete | No | Yes | Clean |
+| On Episode File Delete For Upgrade | No | No | Deferred to upgrade event |
+| On Import Complete (if offered) | No | No | Avoid redundant import notifications |
+| On Grab | No | No | No media imported yet |
+| On Series Added | No | No | Not a media import |
+| On Health Issue / Restored | No | No | Not library maintenance |
+| On Application Update | No | No | Not library maintenance |
+
+[Sonarr Connect documentation](https://wiki.servarr.com/sonarr/settings#connect)
+
+#### Lidarr
+
+| Notification trigger (where available) | Enable initially | After validation | Kodi-arr operation |
+| --- | --- | --- | --- |
+| On Import / Album Import | Yes | Yes | Scan imported album directory |
+| On Upgrade | No | Yes | Scan, then global audio clean |
+| On Rename | No | Yes | Scan, then global audio clean |
+| On Artist Delete | No | Yes | Global audio clean if media deleted |
+| On Album Delete | No | Yes | Global audio clean if media deleted |
+| On Track File Delete | No | Yes | Global audio clean |
+| On Track File Delete For Upgrade | No | No | Deferred to upgrade event |
+| On Track Retag | No | No | Not a forced metadata refresh |
+| On Grab / Release Grab | No | No | No media imported yet |
+| On Artist Added | No | No | Not a media import |
+| On Health Issue / Restored | No | No | Not library maintenance |
+| On Application Update | No | No | Not library maintenance |
+
+[**Lidarr Connect documentation**](https://wiki.servarr.com/lidarr/settings#connect). Some Lidarr versions do not expose all listed events; these are conditional recommendations, not a claim that every option exists. Audio clean is global, and listening history restoration is not implemented.
+
+### Test and activate
+
+1. Click **Test** in the Arr Webhook dialog, then **Save**. A successful test returns HTTP 200 with no queued job. The kodi-arr Logs tab and Docker logs should show the source and Test event.
+2. Before the first real import test, disable native Kodi Connect Update Library and Clean Library for that instance to avoid overlapping operations. Other notification-only connections can remain enabled.
+3. Import one new media item. Confirm the job appears in Queue, transitions to running and completes only after Kodi completion notifications. Verify the item in Kodi and confirm its stored path matches the intended mapping.
+4. Test an upgrade, rename and deletion separately against a backed-up library before enabling the corresponding triggers on production instances. Check for stale entries and verify watched/resume state.
+5. Repeat for every instance. A successful webhook Test proves HTTP delivery and authentication, not real event compatibility or scan completion.
+
+### Manual maintenance
+
+Each Dashboard action has a **?** help button. Scan discovers new items; Clean removes obsolete library records; Refresh scans, waits for completion, then cleans and attempts video watch-state restoration. Manual actions target the entire corresponding library and require confirmation. Refresh is not forced metadata or artwork scraping. Global cleaning is enabled by default for new installations, and existing saved settings are preserved. Source preflight checks run before cleaning.
+
+## Queue and operation behavior
 
 The worker persists jobs in SQLite, merges pending jobs by directory, retries failures up to five attempts and serializes operations with an exclusive worker lock. It subscribes to Kodi notifications before issuing maintenance, requires start and finish events, and checks expected imported paths when supplied. Acknowledgment alone is not completion. Upgrades scan before cleaning to avoid removing an old record before the replacement is found. If scan cannot index a replacement, the job retries and eventually fails rather than cleaning first. Video clean is scoped to the supplied directory with the corresponding movies/tvshows content type; audio clean is global. Global cleaning defaults to enabled for new installations, but existing explicit false settings remain unchanged. Before any clean, Kodi must enumerate its relevant sources and successfully list a nonempty directory at every source and configured mapping root. Failed or empty listings block cleaning and trigger normal queue retries. Manual Dashboard actions retain confirmation; webhooks are unattended. Audio watched/listening state is not preserved; video playcount/resume restoration is best-effort for unambiguous IDs and needs live regression tests. No guarantee of full metadata preservation.
 
@@ -48,6 +147,8 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Added contextual maintenance help and detailed per-application webhook setup and notification trigger tables.
 
 - Enable global cleaning by default for new installations; preserve existing opt-outs, check Kodi source availability before cleaning, and specify video content type for targeted cleans.
 
