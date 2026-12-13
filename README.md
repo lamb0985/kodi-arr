@@ -28,7 +28,7 @@ All endpoints require configured Basic Auth unless disabled. Webhooks accept JSO
 
 ## Publishing
 
-GitHub Actions tests normalization, queue merging and authentication before building AMD64 and ARM64 images. Configure repository Actions secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN for publishing to lamb0985/kodi-arr. A passing workflow and a registry manifest are required before claiming a published image.
+GitHub Actions tests normalization, queue merging and authentication before building AMD64 and ARM64 images. Configure the repository Actions secret DOCKERHUB_TOKEN (the Docker Hub username is fixed to lamb0985) for publishing to lamb0985/kodi-arr. A passing workflow and a registry manifest are required before claiming a published image.
 
 ## Application icon
 
