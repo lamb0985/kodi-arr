@@ -169,4 +169,16 @@ class Tests(unittest.TestCase):
         finally:
             k.close()
 
+    def test_clean_deduplicates_trailing_slashes(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi({**DEFAULT,"sources":{"radarr4k":self.source}})
+        k.rpc=Mock(side_effect=[{"sources":[{"file":"nfs://host/media/4k/"},{"file":"nfs://host/media/4k-other/"}]},{"files":[{"file":"a"}]},{"files":[{"file":"b"}]}])
+        try:
+            k.verify_clean_sources("VideoLibrary")
+            self.assertEqual(k.rpc.call_count,3)
+            self.assertEqual({c.args[1]["directory"] for c in k.rpc.call_args_list[1:]},{"nfs://host/media/4k/","nfs://host/media/4k-other/"})
+        finally:
+            k.close()
+
 if __name__=="__main__": unittest.main()

@@ -154,6 +154,8 @@ For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](h
 
 ## Changelog
 
+- Deduplicate equivalent NFS, SMB and local media roots with or without trailing slashes before cleaning preflight, retaining the original Kodi directory path and all availability safeguards.
+
 - Exclude Kodi-discovered virtual add-on and database sources from filesystem preflight checks; retain checks for every mapped media root and block cleaning when no physical roots remain.
 
 - Correct webhook trigger capability mapping, enable recommended triggers by default, verify saved webhooks, and separate draft API testing from root discovery.

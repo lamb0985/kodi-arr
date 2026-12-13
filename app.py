@@ -247,6 +247,17 @@ class Kodi:
             raise RuntimeError("Clean blocked: cannot enumerate Kodi "+media+" sources") from e
         if not roots:
             raise RuntimeError("Clean blocked: no physical media roots to verify")
+        # Keep one original path per equivalent root, preferring Kodi's
+        # directory-style trailing slash when both representations exist.
+        # Do not rewrite actual RPC paths or stored mappings.
+        unique = {}
+        for root in sorted(roots):
+            scheme = urlsplit(root).scheme.lower()
+            key = root.rstrip("/") or "/" if scheme in ("","nfs","smb","file") else root
+            unique[key] = root
+        if len(unique) != len(roots):
+            log.info("Clean preflight deduplicated %s roots to %s",len(roots),len(unique))
+        roots = set(unique.values())
         for root in sorted(roots):
             scheme = urlsplit(root).scheme.lower()
             if scheme and scheme not in {"nfs","smb","file","special","multipath","ftp","ftps","sftp","dav","davs","http","https","upnp"}:
