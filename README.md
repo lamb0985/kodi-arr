@@ -1,3 +1,5 @@
+<p align="center"><a href="https://github.com/lamb0985/kodi-arr"><img src="static/icon.png" alt="kodi-arr icon" width="128" height="128"></a></p>
+
 # kodi-arr
 
 Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
@@ -28,6 +30,12 @@ All endpoints require configured Basic Auth unless disabled. Webhooks accept JSO
 
 GitHub Actions tests normalization, queue merging and authentication before building AMD64 and ARM64 images. Configure repository Actions secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN for publishing to lamb0985/kodi-arr. A passing workflow and a registry manifest are required before claiming a published image.
 
+## Application icon
+
+For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
+
 ## Changelog
+
+- Added consistent application branding, WebUI icon, browser favicon and container icon metadata.
 
 - 0.1.0 preview: webhook normalization, path mappings, persistent queue, Kodi completion notifications, Dracula dashboard, authenticated API, Docker build.

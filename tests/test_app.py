@@ -30,4 +30,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(app.test_client().get("/").status_code,401)
         self.assertEqual(app.test_client().get("/",auth=("admin","admin")).status_code,200)
 
+    def test_branding(self):
+        client=app.test_client()
+        response=client.get("/",auth=("admin","admin"))
+        self.assertIn(b'/static/icon.png',response.data)
+        icon=client.get("/static/icon.png",auth=("admin","admin"))
+        self.assertEqual(icon.status_code,200)
+        self.assertEqual(icon.mimetype,"image/png")
+        self.assertTrue(icon.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
 if __name__=="__main__": unittest.main()
