@@ -1,4 +1,5 @@
-import os, json, time, sqlite3, threading, logging, hmac, posixpath, fcntl
+import os, json, time, sqlite3, threading, logging, hmac, posixpath, fcntl, sys, re
+from urllib.parse import urlsplit
 from pathlib import Path
 from urllib.parse import quote, unquote
 from logging.handlers import RotatingFileHandler
@@ -21,7 +22,10 @@ log.setLevel(logging.INFO)
 handler = RotatingFileHandler(ROOT / "logs" / "kodi-arr.log", maxBytes=2000000, backupCount=3)
 handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
 log.addHandler(handler)
-log.addHandler(logging.StreamHandler())
+console = logging.StreamHandler(sys.stdout)
+console.setFormatter(handler.formatter)
+log.addHandler(console)
+log.propagate = False
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 
@@ -51,6 +55,13 @@ def authenticate():
     if request.method in ("POST", "PUT", "DELETE") and not request.path.startswith("/webhook/"):
         if request.headers.get("X-Kodi-Arr") != "1":
             return jsonify(error="Missing application request header"), 403
+
+@app.after_request
+def request_log(response):
+    # Do not log request bodies, authorization headers or query strings.
+    if request.method != "GET" or response.status_code >= 400:
+        log.info("HTTP %s %s -> %s", request.method, request.path, response.status_code)
+    return response
 
 def translate(path, source):
     if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
@@ -296,13 +307,26 @@ def worker():
     try:
         fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        log.warning("Queue worker lock already held; this process will not process jobs")
         return
+    log.info("Queue worker started; exclusive lock acquired")
+    last_status = None
+    heartbeat = 0
     with db() as c:
         c.execute("UPDATE jobs SET state='queued',due=? WHERE state='running'", (time.time(),))
     while True:
         try:
             cfg = config()
-            if not cfg["kodi_url"] or not cfg["notification_url"]:
+            configured = bool(cfg["kodi_url"] and cfg["notification_url"])
+            if configured != last_status:
+                log.info("Worker %s", "ready; waiting for jobs" if configured else "waiting for Kodi configuration in Settings")
+                last_status = configured
+            if time.monotonic() >= heartbeat:
+                with db() as c:
+                    counts = dict(c.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall())
+                log.info("Queue heartbeat: configured=%s queued=%s running=%s completed=%s failed=%s", configured, counts.get("queued",0), counts.get("running",0), counts.get("completed",0), counts.get("failed",0))
+                heartbeat = time.monotonic() + 60
+            if not configured:
                 time.sleep(2)
                 continue
             with db() as c:
@@ -314,9 +338,11 @@ def worker():
                 time.sleep(1)
                 continue
             try:
+                log.info("Job %s started: source=%s action=%s library=%s attempt=%s",row["id"],row["source"],row["kind"],row["library"],row["attempts"]+1)
                 detail = process(row,cfg)
                 with db() as c:
                     c.execute("UPDATE jobs SET state='completed',detail=? WHERE id=?",(detail,row["id"]))
+                log.info("Job %s completed",row["id"])
             except Exception as e:
                 detail = str(e)
                 log.error("Job %s failed: %s",row["id"],detail)
@@ -345,37 +371,67 @@ def get_settings():
 
 @app.put("/api/settings")
 def put_settings():
-    cfg = request.get_json()
+    cfg = request.get_json(silent=True)
     try:
         if not isinstance(cfg,dict) or set(cfg) != set(DEFAULT):
             raise ValueError("Settings keys must match the supplied template")
         for key, prefix in (("kodi_url",("http://","https://")),("notification_url",("ws://","wss://"))):
-            if cfg[key] and not cfg[key].startswith(prefix):
+            if not isinstance(cfg[key],str):
                 raise ValueError("Invalid " + key)
+            if cfg[key]:
+                u = urlsplit(cfg[key])
+                if not cfg[key].startswith(prefix) or not u.hostname or u.username or u.password or u.fragment or u.query:
+                    raise ValueError("Invalid " + key + ": use a host URL without embedded credentials")
+                if u.port is not None and not 1 <= u.port <= 65535:
+                    raise ValueError("Invalid port")
+        if not all(isinstance(cfg[k],str) for k in ("kodi_user","kodi_password")):
+            raise ValueError("Kodi credentials must be strings")
+        if type(cfg["timeout"]) is not int or type(cfg["debounce"]) is not int or not isinstance(cfg["sources"],dict):
+            raise ValueError("Invalid settings types")
         if not 10 <= cfg["timeout"] <= 3600 or not 0 <= cfg["debounce"] <= 300 or type(cfg["allow_global_clean"]) is not bool:
             raise ValueError("Invalid timeout, debounce or clean setting")
         for name,s in cfg["sources"].items():
-            if not name or s["type"] not in ("radarr","sonarr","lidarr") or not s["mappings"]:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+",name) or not isinstance(s,dict) or s["type"] not in ("radarr","sonarr","lidarr") or not isinstance(s["mappings"],dict) or not s["mappings"]:
                 raise ValueError("Invalid source")
             for old,new in s["mappings"].items():
-                if not old.startswith("/") or not new.startswith(("nfs://","smb://","/")):
+                if not isinstance(new,str) or not old.startswith("/") or ".." in old.split("/") or not new.startswith(("nfs://","smb://","/")) or ".." in unquote(new).split("/"):
                     raise ValueError("Invalid mapping")
         tmp = ROOT / ("config-" + str(threading.get_ident()) + ".tmp")
         tmp.write_text(json.dumps(cfg,indent=2))
         tmp.chmod(0o600)
         tmp.replace(SETTINGS)
+        log.info("Settings saved: %s Arr sources, global clean=%s", len(cfg["sources"]), cfg["allow_global_clean"])
         return jsonify(saved=True)
     except (ValueError,TypeError,KeyError,AttributeError) as e:
         return jsonify(error=str(e)),400
 
 @app.post("/api/test")
 def test_kodi():
-    k = Kodi(config())
+    cfg = config()
+    draft = request.get_json(silent=True) or {}
+    keys = ("kodi_url","notification_url","kodi_user","kodi_password")
+    if not isinstance(draft,dict) or any(k not in keys or not isinstance(v,str) for k,v in draft.items()):
+        return jsonify(error="Invalid connection settings"),400
+    cfg.update(draft)
+    try:
+        for key,schemes in (("kodi_url",("http","https")),("notification_url",("ws","wss"))):
+            u=urlsplit(cfg[key])
+            if u.scheme not in schemes or not u.hostname or u.username or u.password or u.query or u.fragment:
+                raise ValueError("Enter valid connection URLs without embedded credentials")
+            _=u.port
+    except ValueError:
+        return jsonify(error="Invalid Kodi connection URL"),400
+    k = Kodi(cfg)
+    log.info("Kodi connection test started")
     try:
         k.connect()
-        return jsonify(connected=True,idle=k.idle())
+        idle = k.idle()
+        log.info("Kodi connection test passed; idle=%s",idle)
+        return jsonify(connected=True,idle=idle)
     except Exception as e:
-        return jsonify(error=str(e)),503
+        # Avoid leaking URLs or credentials from connection exceptions.
+        log.warning("Kodi connection test failed: %s",type(e).__name__)
+        return jsonify(error="Kodi connection failed ("+type(e).__name__+"). Check HTTP/WebSocket URLs, published ports, credentials and remote control settings."),503
     finally:
         k.close()
 
@@ -403,6 +459,9 @@ def manual(media,action):
 
 init()
 if __name__ == "__main__":
+    log.info("kodi-arr starting | config=%s | authentication=%s", ROOT, "enabled" if AUTH else "disabled")
+    log.info("Persistent queue: %s | log file: %s", DB, ROOT / "logs" / "kodi-arr.log")
+    log.info("WebUI and webhook API listening on port 18790")
     threading.Thread(target=worker,daemon=True).start()
     from waitress import serve
     serve(app,host="0.0.0.0",port=18790,threads=8)

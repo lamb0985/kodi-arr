@@ -10,7 +10,20 @@ Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
 
 Use compose.yaml. Default WebUI port: 18790. Default authentication: admin/admin; change before any external exposure. REQUIRE_AUTH accepts True/False case-insensitively. Unraid persistent configuration: /mnt/cache/appdata/kodi-arr. Media mount is read-only.
 
-Open http://YOUR-SERVER:18790 and select Settings. Configure Kodi HTTP JSON-RPC and notification WebSocket addresses (normally ws://HOST:9090/jsonrpc), Kodi username/password and source mappings. Enable Kodi remote control and expose its notification port on the LAN if necessary. Example settings are in config.example.json. Test Kodi before enabling webhooks. The test checks HTTP and WebSocket connectivity and scanning status, not actual completion events.
+Open http://YOUR-SERVER:18790. The first-run setup opens automatically if Kodi or Arr sources are not configured.
+
+1. Kodi connection: enter HTTP and WebSocket URLs, or use the host/port builder. Kodi's usual ports are 8080 and 9090; use published host ports for Docker. Enter Kodi's own credentials. Enable HTTP remote control and remote control from other systems in Kodi.
+2. Click Test connection to check the entered values without saving or starting maintenance.
+3. Arr instances: add one entry per Radarr, Sonarr or Lidarr instance. Choose the type and give it a unique name. Add path mappings from the paths reported by Arr to the exact paths stored by Kodi (including NFS/SMB paths even if Kodi substitutes them internally).
+4. Review timeout, debounce and global-clean options. Leave global cleaning disabled until all sources have been verified. Save settings.
+5. Copy each generated webhook URL into the corresponding Arr Connect Webhook. Use the kodi-arr Docker AUTH_USER/AUTH_PSWD values, not the Kodi credentials. Test the webhook.
+6. Start with a new import; verify queue completion and the Kodi record. Do not enable upgrade/delete processing until live cleanup and watch-state behavior have been validated.
+
+Existing JSON settings load into the form automatically. Advanced JSON import/export remains available. The example configuration is optional, not required. The [Unraid template](unraid/kodi-arr.xml) is available for native Docker installation.
+
+### Docker logs
+
+Startup, worker status, one-minute idle heartbeats, settings saves, webhook requests, connection tests and job transitions are written to Docker stdout and the rotating file under /config/logs/kodi-arr.log. In Unraid open the container's Logs window; the WebUI Logs tab shows the persistent application log. Credentials and request bodies are not included in request diagnostics.
 
 ## Arr setup
 
@@ -35,6 +48,8 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Graphical first-run setup, connection URL builder, draft connection tests, multiple instance/path editors, webhook URL copying, optional JSON editor, and startup/queue Docker diagnostics.
 
 - Added consistent application branding, WebUI icon, browser favicon and container icon metadata.
 

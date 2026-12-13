@@ -39,4 +39,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(icon.mimetype,"image/png")
         self.assertTrue(icon.data.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_settings_roundtrip(self):
+        from app import DEFAULT
+        client=app.test_client()
+        cfg={**DEFAULT,"kodi_url":"http://host:18080/jsonrpc","notification_url":"ws://host:19090/jsonrpc","sources":{"radarr4k":self.source}}
+        r=client.put("/api/settings",json=cfg,auth=("admin","admin"),headers={"X-Kodi-Arr":"1"})
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(client.get("/api/settings",auth=("admin","admin")).json,cfg)
+        cfg["sources"]={"bad/name":self.source}
+        self.assertEqual(client.put("/api/settings",json=cfg,auth=("admin","admin"),headers={"X-Kodi-Arr":"1"}).status_code,400)
+    def test_setup_markup(self):
+        r=app.test_client().get("/",auth=("admin","admin"))
+        for field in (b'id="settings-form"',b'id="add-source"',b'id="test-draft"',b'id="advanced"',b'id="build-urls"'):
+            self.assertIn(field,r.data)
+    def test_draft_rejects_bad_url(self):
+        r=app.test_client().post("/api/test",json={"kodi_url":"http://user:password@host"},auth=("admin","admin"),headers={"X-Kodi-Arr":"1"})
+        self.assertEqual(r.status_code,400)
+    def test_console_handler(self):
+        import sys, logging
+        from app import log
+        self.assertTrue(any(isinstance(h,logging.StreamHandler) and h.stream is sys.stdout for h in log.handlers))
+
 if __name__=="__main__": unittest.main()
