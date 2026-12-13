@@ -1,6 +1,6 @@
 <p align="center"><a href="https://github.com/lamb0985/kodi-arr"><img src="static/banner.svg" alt="kodi-arr — Centralized Kodi library maintenance" width="1100"></a></p>
 
-# kodi-arr
+# Kodi-arr
 
 Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
 
@@ -157,9 +157,9 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 
 ## Optional Chorus2 shortcut
 
-Add the original kodi-arr icon as an external link in Kodi's existing Chorus2 web interface. This does not replace Chorus2, modify its compiled JavaScript, or redirect Kodi maintenance actions.
+Add the updated Kodi-arr composite icon as an external link in Kodi's existing Chorus2 web interface. This does not replace Chorus2, modify its compiled JavaScript, or redirect Kodi maintenance actions.
 
-**Download:** [Host-side setup.sh](integrations/chorus2/setup.sh) (use GitHub's Raw download). Run it on the Linux host, not inside the Kodi container. Bash and Python 3 are required for native mode; Docker mode uses Python 3 inside Kodi. The installer is self-contained and includes the original icon.
+**Download:** [Host-side setup.sh](integrations/chorus2/setup.sh) (use GitHub's Raw download). Run it on the Linux host, not inside the Kodi container. Bash and Python 3 are required for native mode; Docker mode uses Python 3 inside Kodi. The installer is self-contained and includes the updated composite icon.
 
 | Installation | Setup options |
 | --- | --- |
@@ -194,7 +194,18 @@ The original Docker-host installation procedure was verified on Kodi Headless Om
 
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
+## Branding and artwork
+
+The banner and application icon incorporate original upstream Kodi, Radarr, Sonarr and Lidarr PNG artwork rather than approximated marks. The project wordmark is white and capitalized as Kodi-arr. Docker image and repository identifiers remain lowercase. The Chorus2 installer embeds the updated composite SVG and requires no network access at startup.
+
+- [Kodi artwork](https://github.com/xbmc/xbmc/blob/master/media/icon80x80.png)
+- [Radarr artwork](https://github.com/Radarr/Radarr/blob/develop/Logo/256.png)
+- [Sonarr artwork](https://github.com/Sonarr/Sonarr/blob/develop/Logo/256.png)
+- [Lidarr artwork](https://github.com/Lidarr/Lidarr/blob/develop/Logo/256.png)
+
 ## Changelog
+
+- Redesign the dashboard with responsive navigation, grouped status cards, configuration and attention panels, and maintenance tiles. Use white Kodi-arr lettering and original upstream artwork in the banner, app icon and Chorus2 shortcut.
 
 - Unified host-side Chorus2 installer with native Linux and Docker modes, container selection, persistent Docker setup, configurable locations and removal.
 
