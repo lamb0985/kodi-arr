@@ -1,10 +1,10 @@
-<p align="center"><a href="https://github.com/lamb0985/kodi-arr"><img src="static/icon.png" alt="kodi-arr icon" width="128" height="128"></a></p>
+<p align="center"><a href="https://github.com/lamb0985/kodi-arr"><img src="static/banner.svg" alt="kodi-arr — Centralized Kodi library maintenance" width="1100"></a></p>
 
 # kodi-arr
 
 Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
 
-**Initial preview — live integration validation required.** Do not enable automated cleaning on a production library until tested against a backup. This service never writes media files or directly modifies MariaDB.
+**Live validation:** a Radarr movie replacement and manual video cleaning completed successfully on Kodi Headless Omega, including user-confirmed playback-state preservation for that test. Sonarr, Lidarr, rename, deletion and other upgrade cases still require independent live validation. Test automated cleaning against a backup. This service never writes media files or directly modifies MariaDB.
 
 ## Deployment
 
@@ -16,8 +16,8 @@ Open http://YOUR-SERVER:18790. The first-run setup opens automatically if Kodi o
 2. Click Test connection to check the entered values without saving or starting maintenance.
 3. Arr instances: add one entry per Radarr, Sonarr or Lidarr instance. Choose the type and give it a unique name. Add path mappings from the paths reported by Arr to the exact paths stored by Kodi (including NFS/SMB paths even if Kodi substitutes them internally).
 4. Review timeout, debounce and global-clean options. Global cleaning is enabled for new installations; existing explicit settings are preserved. Before every clean, Kodi lists its relevant library sources and configured mapping roots. Save settings.
-5. Copy each generated webhook URL into the corresponding Arr Connect Webhook. Use the kodi-arr Docker AUTH_USER/AUTH_PSWD values, not the Kodi credentials. Test the webhook.
-6. Start with a new import; verify queue completion and the Kodi record. Do not enable upgrade/delete processing until live cleanup and watch-state behavior have been validated.
+5. Use Test API beside each API key, Detect Root Folders if needed, then save and select Auto-Configure Webhook or Auto-Configure All Webhooks. Manual Arr Connect configuration is also supported. Use the kodi-arr Docker AUTH_USER/AUTH_PSWD values, not the Kodi credentials.
+6. For a new installation, uncheck the full-trigger option for import-only testing if necessary. Verify completion in History and the Kodi record, then enable the recommended triggers after validating cleanup and playback state.
 
 Existing JSON settings load into the form automatically. Advanced JSON import/export remains available. The example configuration is optional, not required. The [Unraid template](unraid/kodi-arr.xml) is available for native Docker installation.
 
@@ -76,6 +76,7 @@ These are examples, not mandatory container names. The endpoint suffix must exac
 | On Movie Delete | No | Yes | Clean if media deleted |
 | On Movie File Delete | No | Yes | Clean |
 | On Movie File Delete For Upgrade | No | Yes | Register pending upgrade; no cleaning |
+| On Manual Interaction Required | No | Yes | Persistent attention notice; no maintenance |
 | On Grab | No | No | No media imported yet |
 | On Movie Added | No | No | Not a media import |
 | On Health Issue / Restored | No | No | Not library maintenance |
@@ -94,6 +95,7 @@ These are examples, not mandatory container names. The endpoint suffix must exac
 | On Episode File Delete | No | Yes | Clean |
 | On Episode File Delete For Upgrade | No | Yes | Register pending upgrade; no cleaning |
 | On Import Complete (if offered) | No | No | Avoid redundant import notifications |
+| On Manual Interaction Required | No | Yes | Persistent attention notice; no maintenance |
 | On Grab | No | No | No media imported yet |
 | On Series Added | No | No | Not a media import |
 | On Health Issue / Restored | No | No | Not library maintenance |
@@ -113,6 +115,7 @@ These are examples, not mandatory container names. The endpoint suffix must exac
 | On Track File Delete | No | Yes | Global audio clean |
 | On Track File Delete For Upgrade | No | Yes | Register pending upgrade; no cleaning |
 | On Track Retag | No | No | Not a forced metadata refresh |
+| On Manual Interaction Required (if available) | No | Yes | Persistent attention notice; no maintenance |
 | On Grab / Release Grab | No | No | No media imported yet |
 | On Artist Added | No | No | Not a media import |
 | On Health Issue / Restored | No | No | Not library maintenance |
@@ -136,7 +139,7 @@ Each Dashboard action has a **?** help button. Scan discovers new items; Clean r
 
 Queue displays pending, running, awaiting retry and unresolved failed jobs only. Completed and failed jobs appear in paginated History, with creation/finish timestamps and last-attempt duration when recorded. Dismiss or Dismiss All Failed removes failures from the active queue without deleting history. Clear History permanently removes completed and dismissed records only. History retention defaults to 30 days; set 0 for indefinite retention. Unresolved failures and active jobs are never pruned. Legacy completion timestamps and durations are unknown and are not fabricated; legacy completed jobs without timestamps are preserved until explicitly cleared. Existing SQLite records are migrated in place.
 
-The worker persists jobs in SQLite, merges pending jobs by directory, retries failures up to five attempts and serializes operations with an exclusive worker lock. It subscribes to Kodi notifications before issuing maintenance, requires start and finish events, and checks expected imported paths when supplied. Acknowledgment alone is not completion. Upgrades scan before cleaning to avoid removing an old record before the replacement is found. If scan cannot index a replacement, the job retries and eventually fails rather than cleaning first. Video clean is scoped to the supplied directory with the corresponding movies/tvshows content type; audio clean is global. Global cleaning defaults to enabled for new installations, but existing explicit false settings remain unchanged. Before any clean, Kodi must enumerate its relevant sources and successfully list a nonempty directory at every source and configured mapping root. Failed or empty listings block cleaning and trigger normal queue retries. Manual Dashboard actions retain confirmation; webhooks are unattended. Audio watched/listening state is not preserved; video playcount/resume restoration is best-effort for unambiguous IDs and needs live regression tests. No guarantee of full metadata preservation.
+The worker persists jobs in SQLite, merges pending jobs by directory, retries failures up to five attempts and serializes operations with an exclusive worker lock. It subscribes to Kodi notifications before issuing maintenance, requires start and finish events, and checks expected imported paths when supplied. Acknowledgment alone is not completion. Upgrades scan before cleaning to avoid removing an old record before the replacement is found. If scan cannot index a replacement, the job retries and eventually fails rather than cleaning first. Video clean is scoped to the supplied directory with the corresponding movies/tvshows content type; audio clean is global. Global cleaning defaults to enabled for new installations, but existing explicit false settings remain unchanged. Before any clean, Kodi must enumerate its relevant sources and successfully list a nonempty directory at every physical source and configured mapping root. Known virtual add-on and database sources are excluded only when discovered by Kodi; equivalent NFS, SMB and local paths with trailing slashes are deduplicated. Failed or empty listings block cleaning and trigger normal queue retries. Manual Dashboard actions retain confirmation; webhooks are unattended. Audio watched/listening state is not preserved; video playcount/resume restoration is best-effort for unambiguous IDs and needs live regression tests. No guarantee of full metadata preservation.
 
 ## Limits
 
@@ -150,11 +153,30 @@ All endpoints require configured Basic Auth unless disabled. Webhooks accept JSO
 
 GitHub Actions tests normalization, queue merging and authentication before building AMD64 and ARM64 images. Configure the repository Actions secret DOCKERHUB_TOKEN (the Docker Hub username is fixed to lamb0985) for publishing to lamb0985/kodi-arr. A passing workflow and a registry manifest are required before claiming a published image.
 
+## Optional Chorus2 WebUI shortcut
+
+The [standalone startup script](integrations/chorus2/99-kodi-arr-shortcut.sh) adds an icon-only kodi-arr external link to the existing Chorus2 WebUI. It uses the original repository PNG, opens a separate browser tab, and does not alter Kodi's compiled JavaScript or redirect maintenance actions. It is a startup customization, not a separately registered Kodi add-on.
+
+### Kodi Headless (LinuxServer-style custom initialization)
+
+1. Download the script from the link above. Save it as `99-kodi-arr-shortcut.sh` in the host directory mounted at `/custom-cont-init.d` in your Kodi Headless container, and make it executable (mode 0755).
+2. For a custom URL, run the script as root inside the Kodi container with the desired HTTP(S) URL as its first argument. The URL is persisted in `/config/.kodi/userdata/kodi-arr-shortcut-url.txt`. Alternatively set the container environment variable `KODI_ARR_SHORTCUT_URL`. If neither is specified, it uses the browser's current hostname and protocol with port 18790; this default may be unsuitable for reverse proxies. Specify the actual reachable public or LAN URL as needed.
+3. Run the script immediately inside the container, or restart Kodi Headless to execute it through its existing custom initialization mechanism.
+4. Hard-refresh Chorus2. The icon should appear in its navigation; a floating shortcut is used if the navigation cannot be detected.
+
+The installer targets `/usr/share/kodi/addons/webinterface.default/index.html`, the active default Chorus2 layout in Kodi Headless Omega. It checks the expected bundle reference, preserves the original HTML backup, prevents duplicate injection and requires Python 3 and writable add-on files. It embeds the icon locally, so startup needs no external network request. Other web skins and installation layouts are not supported by this script.
+
+**Uninstall:** run the script inside the container with `--remove` as its argument, then delete the persistent startup script from the host init directory. Hard-refresh Chorus2. Removal deletes only the injected script reference and its assets/configuration; it does not overwrite newer upstream HTML with an old backup. The backup remains available for diagnostics.
+
+The earlier prototype was tested on Kodi Headless Omega with Chorus2 embedded in Organizr. The repository version uses the original icon and configurable URL; verify its appearance and target on your browser before relying on it.
+
 ## Application icon
 
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Shared Dracula-themed WebUI and README banner using the original application icon; optional persistent icon-only Chorus2 shortcut with configurable URL and uninstall support.
 
 - Separate active Queue and paginated History; add failure dismissal, safe history clearing, retention, timestamps and attempt duration.
 
