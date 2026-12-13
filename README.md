@@ -244,6 +244,8 @@ The banner and application icon incorporate original upstream Kodi, Radarr, Sona
 
 ## Changelog
 
+- Correct the Chorus2 HTML bundle-reference regular expression and HTML insertion newline; retain the installation, repair, repeat and removal regression tests.
+
 - Fix Chorus2 Docker filesystem checks, repair malformed persisted URLs automatically, verify destination readback, and provide a paste-ready host CLI installation command.
 
 - Redesign the dashboard with responsive navigation, grouped status cards, configuration and attention panels, and maintenance tiles. Use white Kodi-arr lettering and original upstream artwork in the banner, app icon and Chorus2 shortcut.

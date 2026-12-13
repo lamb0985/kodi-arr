@@ -40,7 +40,7 @@ def atomic(path, data, mode=0o644):
 html = index.read_text(encoding="utf-8")
 if arg == "--remove":
     # Remove only our tag, never restore an outdated full upstream index.
-    updated = re.sub(r'(?m)^[ \\t]*'+re.escape(tag)+r'[ \\t]*\\r?\\n?', '', html)
+    updated = re.sub(r'(?m)^[ \t]*'+re.escape(tag)+r'[ \t]*\r?\n?', '', html)
     updated = updated.replace(tag, "")
     if updated != html:
         atomic(index, updated.encode(), index.stat().st_mode & 0o777)
@@ -60,11 +60,11 @@ if url:
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or any(c.isspace() or ord(c)<32 for c in url):
         raise SystemExit("ERROR: Supply a valid HTTP(S) kodi-arr URL without embedded credentials")
     _ = u.port
-pattern = re.compile(r'<script\\s+src=["\']js/kodi-webinterface\\.js["\']\\s*>\\s*</script>', re.I)
+pattern = re.compile(r"""<script\s+src=["']js/kodi-webinterface\.js["']\s*>\s*</script>""", re.I)
 if html.count(tag) > 1:
     raise SystemExit("ERROR: Multiple shortcut references; inspect before updating")
 if tag not in html:
-    updated, count = pattern.subn(lambda m: m.group(0)+"\\n        "+tag, html, count=1)
+    updated, count = pattern.subn(lambda m: m.group(0)+"\n        "+tag, html, count=1)
     if count != 1:
         raise SystemExit("ERROR: Chorus2 bundle reference missing; no changes made")
 else:
