@@ -4,6 +4,8 @@
 
 Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
 
+**Contents:** [Deployment](#deployment) · [Webhook provisioning](#automatic-webhook-provisioning) · [Arr setup](#arr-setup) · [Queue and history](#queue-and-operation-behavior) · [Chorus2 shortcut](#optional-chorus2-shortcut) · [API](#api) · [Limits](#limits) · [Changelog](#changelog)
+
 **Live validation:** a Radarr movie replacement and manual video cleaning completed successfully on Kodi Headless Omega, including user-confirmed playback-state preservation for that test. Sonarr, Lidarr, rename, deletion and other upgrade cases still require independent live validation. Test automated cleaning against a backup. This service never writes media files or directly modifies MariaDB.
 
 ## Deployment
@@ -153,28 +155,48 @@ All endpoints require configured Basic Auth unless disabled. Webhooks accept JSO
 
 GitHub Actions tests normalization, queue merging and authentication before building AMD64 and ARM64 images. Configure the repository Actions secret DOCKERHUB_TOKEN (the Docker Hub username is fixed to lamb0985) for publishing to lamb0985/kodi-arr. A passing workflow and a registry manifest are required before claiming a published image.
 
-## Optional Chorus2 WebUI shortcut
+## Optional Chorus2 shortcut
 
-The [standalone startup script](integrations/chorus2/99-kodi-arr-shortcut.sh) adds an icon-only kodi-arr external link to the existing Chorus2 WebUI. It uses the original repository PNG, opens a separate browser tab, and does not alter Kodi's compiled JavaScript or redirect maintenance actions. It is a startup customization, not a separately registered Kodi add-on.
+Add the original kodi-arr icon as an external link in Kodi's existing Chorus2 web interface. This does not replace Chorus2, modify its compiled JavaScript, or redirect Kodi maintenance actions.
 
-### Kodi Headless (LinuxServer-style custom initialization)
+**Download:** [Host-side setup.sh](integrations/chorus2/setup.sh) (use GitHub's Raw download). Run it on the Linux host, not inside the Kodi container. Bash and Python 3 are required for native mode; Docker mode uses Python 3 inside Kodi. The installer is self-contained and includes the original icon.
 
-1. Download the script from the link above. Save it as `99-kodi-arr-shortcut.sh` in the host directory mounted at `/custom-cont-init.d` in your Kodi Headless container, and make it executable (mode 0755).
-2. For a custom URL, run the script as root inside the Kodi container with the desired HTTP(S) URL as its first argument. The URL is persisted in `/config/.kodi/userdata/kodi-arr-shortcut-url.txt`. Alternatively set the container environment variable `KODI_ARR_SHORTCUT_URL`. If neither is specified, it uses the browser's current hostname and protocol with port 18790; this default may be unsuitable for reverse proxies. Specify the actual reachable public or LAN URL as needed.
-3. Run the script immediately inside the container, or restart Kodi Headless to execute it through its existing custom initialization mechanism.
-4. Hard-refresh Chorus2. The icon should appear in its navigation; a floating shortcut is used if the navigation cannot be detected.
+| Installation | Setup options |
+| --- | --- |
+| Native Linux Kodi / Kodi Headless | `--native` |
+| Docker / Unraid Kodi Headless | `--docker` |
+| Specific Docker container | `--container NAME` |
+| Custom Chorus2 path | `--root PATH` |
+| Custom native Kodi profile | `--profile PATH` |
+| Explicit browser-reachable kodi-arr URL | `--url URL` |
+| Temporary Docker install | `--no-persist` |
+| Remove shortcut | `--remove` |
 
-The installer targets `/usr/share/kodi/addons/webinterface.default/index.html`, the active default Chorus2 layout in Kodi Headless Omega. It checks the expected bundle reference, preserves the original HTML backup, prevents duplicate injection and requires Python 3 and writable add-on files. It embeds the icon locally, so startup needs no external network request. Other web skins and installation layouts are not supported by this script.
+### Native Linux
 
-**Uninstall:** run the script inside the container with `--remove` as its argument, then delete the persistent startup script from the host init directory. Hard-refresh Chorus2. Removal deletes only the injected script reference and its assets/configuration; it does not overwrite newer upstream HTML with an old backup. The backup remains available for diagnostics.
+Run the downloaded setup.sh with the native option, optionally specifying the Chorus2 directory and Kodi profile. Run with appropriate filesystem permissions. The installer discovers common system installation directories and uses the invoking user's Kodi profile by default. A native Kodi package update may replace the customized HTML, so rerun setup after such an update. No automatic system service is installed.
 
-The earlier prototype was tested on Kodi Headless Omega with Chorus2 embedded in Organizr. The repository version uses the original icon and configurable URL; verify its appearance and target on your browser before relying on it.
+### Docker / Unraid
+
+Run the downloaded setup.sh on the Docker host with the Docker option. It detects running compatible Kodi containers, prompts for selection if more than one is found, and runs the patch internally using Docker exec. No manual container shell is required.
+
+For persistence, the container must have a writable host bind mount at /custom-cont-init.d and support LinuxServer-style startup scripts. The setup installs the managed startup script there automatically. For other Docker images without this hook, use the temporary installation option or configure a suitable startup hook yourself. The underlying [startup patcher](integrations/chorus2/99-kodi-arr-shortcut.sh) remains available for advanced use inside the container; it is not the recommended host entry point.
+
+### URL and removal
+
+Specify the actual URL accessible from the browser, especially when using reverse proxies. Without an explicit or saved URL the shortcut uses the current browser hostname and protocol with port 18790. The explicit URL is saved in the Kodi profile. Hard-refresh Chorus2 after installation.
+
+Run setup again in the same mode with the remove option to remove only the managed shortcut assets and HTML reference. Docker mode also removes the managed startup installer. Original HTML backups are retained; the original compiled JavaScript is never changed.
+
+The original Docker-host installation procedure was verified on Kodi Headless Omega. The unified host installer and native Linux mode require additional live validation. Other web skins are not supported.
 
 ## Application icon
 
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Unified host-side Chorus2 installer with native Linux and Docker modes, container selection, persistent Docker setup, configurable locations and removal.
 
 - Shared Dracula-themed WebUI and README banner using the original application icon; optional persistent icon-only Chorus2 shortcut with configurable URL and uninstall support.
 

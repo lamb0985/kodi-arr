@@ -14,13 +14,13 @@ import re
 import shutil
 import tempfile
 
-root = Path("/usr/share/kodi/addons/webinterface.default")
+root = Path(os.environ.get("KODI_ARR_CHORUS_ROOT", "/usr/share/kodi/addons/webinterface.default"))
 index = root / "index.html"
 script = root / "js/kodi-arr-shortcut.js"
 icon = root / "kodi-arr-shortcut.png"
 backup = root / "index.html.kodiarr-original"
 tag = '<script src="js/kodi-arr-shortcut.js"></script>'
-url_file = Path("/config/.kodi/userdata/kodi-arr-shortcut-url.txt")
+url_file = Path(os.environ.get("KODI_ARR_URL_FILE", "/config/.kodi/userdata/kodi-arr-shortcut-url.txt"))
 arg = os.environ.get("KODI_ARR_SHORTCUT_URL", "")
 if not index.is_file():
     raise SystemExit("ERROR: Chorus2 index.html missing; no changes made")
@@ -121,6 +121,7 @@ png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAAAwFBMVEUr
 atomic(icon, png)
 atomic(script, javascript.encode())
 if url and arg:
+    url_file.parent.mkdir(parents=True, exist_ok=True)
     atomic(url_file, (url+"\\n").encode(), 0o644)
 if updated != html:
     atomic(index, updated.encode(), index.stat().st_mode & 0o777)

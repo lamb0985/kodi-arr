@@ -18,6 +18,7 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
+      - run: bash -n integrations/chorus2/setup.sh && bash -n integrations/chorus2/99-kodi-arr-shortcut.sh && bash integrations/chorus2/setup.sh --help
   publish:
     needs: test
     runs-on: ubuntu-latest
