@@ -181,4 +181,36 @@ class Tests(unittest.TestCase):
         finally:
             k.close()
 
+    def test_history_lifecycle(self):
+        import time
+        from app import prune_history
+        client=app.test_client()
+        headers={"X-Kodi-Arr":"1"}
+        auth=("admin","admin")
+        old=time.time()-40*86400
+        with db() as c:
+            ids={}
+            for state in ("queued","running","failed","completed"):
+                ids[state]=c.execute("INSERT INTO jobs(source,library,kind,directory,expected,state,due,created,finished) VALUES(?,?,?,?,?,?,?,?,?)",("history-test","VideoLibrary","scan","/test","[]",state,old,old,old)).lastrowid
+        try:
+            d=client.get("/api/queue",auth=auth).json
+            active={j["id"] for j in d["jobs"]}
+            self.assertTrue({ids["queued"],ids["running"],ids["failed"]}<=active)
+            self.assertNotIn(ids["completed"],active)
+            self.assertTrue(client.post("/api/jobs/dismiss/"+str(ids["failed"]),json={},headers=headers,auth=auth).json["dismissed"])
+            self.assertNotIn(ids["failed"],{j["id"] for j in client.get("/api/queue",auth=auth).json["jobs"]})
+            hist={j["id"] for j in client.get("/api/history",auth=auth).json["jobs"]}
+            self.assertTrue({ids["failed"],ids["completed"]}<=hist)
+            with db() as c:
+                prune_history(c,30)
+                self.assertIsNone(c.execute("SELECT id FROM jobs WHERE id=?",(ids["completed"],)).fetchone())
+                self.assertIsNotNone(c.execute("SELECT id FROM jobs WHERE id=?",(ids["failed"],)).fetchone())
+            client.post("/api/history/clear",json={},headers=headers,auth=auth)
+            with db() as c:
+                self.assertIsNone(c.execute("SELECT id FROM jobs WHERE id=?",(ids["failed"],)).fetchone())
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs WHERE id IN (?,?)",(ids["queued"],ids["running"])).fetchone()[0],2)
+        finally:
+            with db() as c:
+                c.execute("DELETE FROM jobs WHERE source='history-test'")
+
 if __name__=="__main__": unittest.main()

@@ -16,7 +16,7 @@ AUTH = os.getenv("REQUIRE_AUTH", "True").lower() == "true"
 USER = os.getenv("AUTH_USER", "admin")
 PASSWORD = os.getenv("AUTH_PSWD", "admin")
 DEFAULT = {"kodi_url": "", "kodi_user": "", "kodi_password": "", "notification_url": "",
-           "timeout": 600, "debounce": 10, "allow_global_clean": True, "sources": {}}
+           "timeout": 600, "debounce": 10, "allow_global_clean": True, "history_retention_days": 30, "sources": {}}
 log = logging.getLogger("kodi-arr")
 log.setLevel(logging.INFO)
 handler = RotatingFileHandler(ROOT / "logs" / "kodi-arr.log", maxBytes=2000000, backupCount=3)
@@ -45,6 +45,11 @@ def init():
           state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
           due REAL NOT NULL, created REAL NOT NULL, detail TEXT NOT NULL DEFAULT '',
           snapshot TEXT NOT NULL DEFAULT '[]')""")
+        columns={r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
+        for name, definition in (("started","REAL"),("finished","REAL"),("duration","REAL"),("dismissed","REAL")):
+            if name not in columns:
+                c.execute("ALTER TABLE jobs ADD COLUMN "+name+" "+definition)
+        c.execute("CREATE INDEX IF NOT EXISTS jobs_state_id ON jobs(state,id)")
         c.execute("""CREATE TABLE IF NOT EXISTS notices (source TEXT NOT NULL, media TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(source,media,kind))""")
 
 @app.before_request
@@ -397,6 +402,14 @@ def process(job, cfg):
     finally:
         k.close()
 
+def prune_history(c, days):
+    if days == 0:
+        return 0
+    # Legacy jobs have no completion timestamp; keep them for a full retention
+    # period after the first migration rather than guessing when they finished.
+    cutoff=time.time()-days*86400
+    return c.execute("DELETE FROM jobs WHERE (state='completed' AND finished IS NOT NULL AND finished<?) OR (state='failed' AND dismissed IS NOT NULL AND dismissed<?)",(cutoff,cutoff)).rowcount
+
 def worker():
     # A process-level lock protects against multiple server processes sharing /config.
     lockfile = open(ROOT / "worker.lock","a")
@@ -419,6 +432,9 @@ def worker():
                 last_status = configured
             if time.monotonic() >= heartbeat:
                 with db() as c:
+                    removed=prune_history(c,cfg["history_retention_days"])
+                    if removed:
+                        log.info("History retention removed %s terminal jobs",removed)
                     counts = dict(c.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall())
                 log.info("Queue heartbeat: configured=%s queued=%s running=%s completed=%s failed=%s", configured, counts.get("queued",0), counts.get("running",0), counts.get("completed",0), counts.get("failed",0))
                 heartbeat = time.monotonic() + 60
@@ -429,22 +445,23 @@ def worker():
                 c.execute("BEGIN IMMEDIATE")
                 row = c.execute("SELECT * FROM jobs WHERE state='queued' AND due<=? ORDER BY id LIMIT 1",(time.time(),)).fetchone()
                 if row:
-                    c.execute("UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?",(row["id"],))
+                    c.execute("UPDATE jobs SET state='running',attempts=attempts+1,started=?,finished=NULL,duration=NULL WHERE id=?",(time.time(),row["id"]))
             if not row:
                 time.sleep(1)
                 continue
             try:
                 log.info("Job %s started: source=%s action=%s library=%s attempt=%s",row["id"],row["source"],row["kind"],row["library"],row["attempts"]+1)
+                attempt_started=time.monotonic()
                 detail = process(row,cfg)
                 with db() as c:
-                    c.execute("UPDATE jobs SET state='completed',detail=? WHERE id=?",(detail,row["id"]))
+                    c.execute("UPDATE jobs SET state='completed',detail=?,finished=?,duration=? WHERE id=?",(detail,time.time(),time.monotonic()-attempt_started,row["id"]))
                 log.info("Job %s completed",row["id"])
             except Exception as e:
                 detail = str(e)
                 log.error("Job %s failed: %s",row["id"],detail)
                 with db() as c:
-                    c.execute("UPDATE jobs SET state=?,due=?,detail=? WHERE id=?",
-                              ("failed" if row["attempts"]>=4 else "queued",time.time()+min(300,15*2**row["attempts"]),detail,row["id"]))
+                    c.execute("UPDATE jobs SET state=?,due=?,detail=?,finished=?,duration=? WHERE id=?",
+                              ("failed" if row["attempts"]>=4 else "queued",time.time()+min(300,15*2**row["attempts"]),detail,time.time(),time.monotonic()-attempt_started,row["id"]))
         except Exception:
             log.exception("Worker error")
             time.sleep(5)
@@ -453,15 +470,60 @@ def worker():
 def home():
     return render_template("index.html")
 
+JOB_COLUMNS="id,source,library,kind,directory,state,attempts,detail,created,started,finished,duration,dismissed,due"
+ACTIVE="state IN ('queued','running') OR (state='failed' AND dismissed IS NULL)"
+HISTORY="state='completed' OR state='failed'"
+
 @app.get("/api/status")
 @app.get("/api/queue")
 def status():
     with db() as c:
-        rows = [dict(r) for r in c.execute("SELECT id,source,library,kind,directory,state,attempts,detail,created FROM jobs ORDER BY id DESC LIMIT 200")]
-    cfg = config()
-    with db() as c:
+        rows=[dict(r) for r in c.execute("SELECT "+JOB_COLUMNS+" FROM jobs WHERE "+ACTIVE+" ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,id")]
+        counts={k:0 for k in ("queued","running","retrying","failed","completed","dismissed","history_failed")}
+        for r in c.execute("SELECT state,attempts,dismissed,COUNT(*) AS n FROM jobs GROUP BY state,attempts,dismissed IS NULL"):
+            state=r["state"]
+            if state=="queued" and r["attempts"]:
+                state="retrying"
+            if state=="failed":
+                counts["history_failed"]+=r["n"]
+                if r["dismissed"] is not None:
+                    state="dismissed"
+            counts[state]=counts.get(state,0)+r["n"]
         notices=[dict(r) for r in c.execute("SELECT * FROM notices ORDER BY created DESC LIMIT 200")]
-    return jsonify(jobs=rows, notices=notices, configured=bool(cfg["kodi_url"] and cfg["notification_url"]), sources=list(cfg["sources"]))
+    cfg=config()
+    return jsonify(jobs=rows,counts=counts,notices=notices,configured=bool(cfg["kodi_url"] and cfg["notification_url"]),sources=list(cfg["sources"]))
+
+@app.get("/api/history")
+def history():
+    try:
+        page=max(1,int(request.args.get("page","1")))
+    except ValueError:
+        return jsonify(error="Invalid page"),400
+    with db() as c:
+        total=c.execute("SELECT COUNT(*) FROM jobs WHERE "+HISTORY).fetchone()[0]
+        rows=[dict(r) for r in c.execute("SELECT "+JOB_COLUMNS+" FROM jobs WHERE "+HISTORY+" ORDER BY COALESCE(finished,created) DESC,id DESC LIMIT 100 OFFSET ?",((page-1)*100,))]
+    return jsonify(jobs=rows,total=total,page=page,page_size=100)
+
+@app.post("/api/jobs/dismiss/<int:job_id>")
+def dismiss_job(job_id):
+    with db() as c:
+        n=c.execute("UPDATE jobs SET dismissed=? WHERE id=? AND state='failed' AND dismissed IS NULL",(time.time(),job_id)).rowcount
+    log.info("Dismissed failed job %s: %s",job_id,bool(n))
+    return jsonify(dismissed=bool(n))
+
+@app.post("/api/jobs/dismiss-all")
+def dismiss_all():
+    with db() as c:
+        n=c.execute("UPDATE jobs SET dismissed=? WHERE state='failed' AND dismissed IS NULL",(time.time(),)).rowcount
+    log.info("Dismissed %s failed jobs",n)
+    return jsonify(dismissed=n)
+
+@app.post("/api/history/clear")
+def clear_history():
+    with db() as c:
+        n=c.execute("DELETE FROM jobs WHERE state='completed' OR (state='failed' AND dismissed IS NOT NULL)").rowcount
+    log.info("Cleared %s history records",n)
+    return jsonify(removed=n)
 
 @app.get("/api/settings")
 def get_settings():
@@ -471,6 +533,8 @@ def get_settings():
 def put_settings():
     cfg = request.get_json(silent=True)
     try:
+        if isinstance(cfg,dict) and "history_retention_days" not in cfg:
+            cfg["history_retention_days"]=config()["history_retention_days"]
         if not isinstance(cfg,dict) or set(cfg) != set(DEFAULT):
             raise ValueError("Settings keys must match the supplied template")
         for key, prefix in (("kodi_url",("http://","https://")),("notification_url",("ws://","wss://"))):
@@ -488,6 +552,8 @@ def put_settings():
             raise ValueError("Invalid settings types")
         if not 10 <= cfg["timeout"] <= 3600 or not 0 <= cfg["debounce"] <= 300 or type(cfg["allow_global_clean"]) is not bool:
             raise ValueError("Invalid timeout, debounce or clean setting")
+        if type(cfg["history_retention_days"]) is not int or not 0 <= cfg["history_retention_days"] <= 3650:
+            raise ValueError("History retention must be 0–3650 days (0 keeps history indefinitely)")
         for name,s in cfg["sources"].items():
             if not re.fullmatch(r"[A-Za-z0-9_-]+",name) or not isinstance(s,dict) or s["type"] not in ("radarr","sonarr","lidarr") or not isinstance(s["mappings"],dict) or not s["mappings"]:
                 raise ValueError("Invalid source")
@@ -695,7 +761,7 @@ def logs():
 @app.post("/api/retry/<int:job_id>")
 def retry(job_id):
     with db() as c:
-        count=c.execute("UPDATE jobs SET state='queued',attempts=0,due=? WHERE id=? AND state='failed'",(time.time(),job_id)).rowcount
+        count=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL WHERE id=? AND state='failed'",(time.time(),job_id)).rowcount
     return jsonify(requeued=bool(count))
 
 @app.post("/api/<media>/<action>")

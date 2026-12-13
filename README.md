@@ -134,6 +134,8 @@ Each Dashboard action has a **?** help button. Scan discovers new items; Clean r
 
 ## Queue and operation behavior
 
+Queue displays pending, running, awaiting retry and unresolved failed jobs only. Completed and failed jobs appear in paginated History, with creation/finish timestamps and last-attempt duration when recorded. Dismiss or Dismiss All Failed removes failures from the active queue without deleting history. Clear History permanently removes completed and dismissed records only. History retention defaults to 30 days; set 0 for indefinite retention. Unresolved failures and active jobs are never pruned. Legacy completion timestamps and durations are unknown and are not fabricated; legacy completed jobs without timestamps are preserved until explicitly cleared. Existing SQLite records are migrated in place.
+
 The worker persists jobs in SQLite, merges pending jobs by directory, retries failures up to five attempts and serializes operations with an exclusive worker lock. It subscribes to Kodi notifications before issuing maintenance, requires start and finish events, and checks expected imported paths when supplied. Acknowledgment alone is not completion. Upgrades scan before cleaning to avoid removing an old record before the replacement is found. If scan cannot index a replacement, the job retries and eventually fails rather than cleaning first. Video clean is scoped to the supplied directory with the corresponding movies/tvshows content type; audio clean is global. Global cleaning defaults to enabled for new installations, but existing explicit false settings remain unchanged. Before any clean, Kodi must enumerate its relevant sources and successfully list a nonempty directory at every source and configured mapping root. Failed or empty listings block cleaning and trigger normal queue retries. Manual Dashboard actions retain confirmation; webhooks are unattended. Audio watched/listening state is not preserved; video playcount/resume restoration is best-effort for unambiguous IDs and needs live regression tests. No guarantee of full metadata preservation.
 
 ## Limits
@@ -142,7 +144,7 @@ Webhook payloads vary by version. Unsupported events or unmapped paths return ex
 
 ## API
 
-All endpoints require configured Basic Auth unless disabled. Webhooks accept JSON. Administrative POST/PUT requests require X-Kodi-Arr: 1. GET /api/status, /api/queue, /api/logs, /api/settings; PUT /api/settings; POST /api/test, /api/retry/ID, /api/video/scan, /api/video/clean, /api/video/refresh (also audio). Maintenance requests accept optional directory. Omitting it queues full-library maintenance.
+All endpoints require configured Basic Auth unless disabled. Webhooks accept JSON. Administrative POST/PUT requests require X-Kodi-Arr: 1. GET /api/status, /api/queue, /api/history?page=1, /api/logs, /api/settings; PUT /api/settings; POST /api/test, /api/retry/ID, /api/jobs/dismiss/ID, /api/jobs/dismiss-all, /api/history/clear, /api/video/scan, /api/video/clean, /api/video/refresh (also audio). Maintenance requests accept optional directory. Omitting it queues full-library maintenance.
 
 ## Publishing
 
@@ -153,6 +155,8 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Separate active Queue and paginated History; add failure dismissal, safe history clearing, retention, timestamps and attempt duration.
 
 - Deduplicate equivalent NFS, SMB and local media roots with or without trailing slashes before cleaning preflight, retaining the original Kodi directory path and all availability safeguards.
 

@@ -6,6 +6,7 @@
   "timeout": 600,
   "debounce": 10,
   "allow_global_clean": true,
+  "history_retention_days": 30,
   "sources": {
     "radarr": {
       "type": "radarr",
