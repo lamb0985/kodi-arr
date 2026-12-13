@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run on the Linux HOST, not inside the Kodi container.
-# Self-contained: embeds the existing Chorus2 patcher and original PNG.
+# Self-contained: embeds the Chorus2 patcher and composite artwork.
 set -euo pipefail
 mode=auto
 container=""
@@ -16,7 +16,7 @@ kodi-arr Chorus2 shortcut — host-side setup
   --docker                 Kodi running in Docker (run on Docker host)
   --container NAME         Explicit Docker container (implies --docker)
   --root PATH              Chorus2 directory (inside container for Docker)
-  --profile PATH           Kodi profile directory containing userdata (native)
+  --profile PATH           Kodi profile directory containing userdata (native or Docker)
   --url URL                Browser-reachable kodi-arr URL
   --remove                 Remove shortcut and managed startup installer
   --no-persist             Docker: patch running container only, no startup hook
@@ -194,95 +194,195 @@ PYTHON_EOF
 
 PATCHER
 chmod 755 "$tmp/99-kodi-arr-shortcut.sh"
+# Probe only bounded, conventional install trees, discovered mount roots and
+# runtime homes. Never traverse the entire host or container filesystem.
+cat > "$tmp/discover.py" <<'PY'
+import os, sys, pwd
+from pathlib import Path
+kind, explicit, *extra = sys.argv[1:]
+def emit(paths, valid):
+    seen = set()
+    for p in paths:
+        try:
+            p = p.resolve()
+            if p not in seen and valid(p):
+                seen.add(p)
+                print(p)
+        except (OSError, RuntimeError):
+            pass
+def homes():
+    for key in ("HOME", "KODI_HOME", "KODI_DATA", "XDG_DATA_HOME"):
+        if os.environ.get(key):
+            yield Path(os.environ[key])
+    for key in ("SUDO_USER", "USER"):
+        if os.environ.get(key):
+            try:
+                yield Path(pwd.getpwnam(os.environ[key]).pw_dir)
+            except KeyError:
+                pass
+    for p in (Path("/home"), Path("/var/lib")):
+        try:
+            yield from (x for x in p.iterdir() if x.is_dir())
+        except OSError:
+            pass
+    yield Path("/config")
+    yield Path("/storage")
+def profiles():
+    for h in list(homes()) + [Path(x) for x in extra if x]:
+        yield h / ".kodi"
+        yield h / "kodi"
+        yield h / ".local/share/kodi"
+        yield h
+        yield h / "config/.kodi"
+def chorus(p):
+    return (p / "index.html").is_file() and (p / "js/kodi-webinterface.js").is_file()
+if kind == "profile":
+    emit([Path(explicit)] if explicit else profiles(), lambda p: (p / "userdata").is_dir())
+elif kind == "root":
+    if explicit:
+        emit([Path(explicit)], chorus)
+    else:
+        bases = [Path(x) for x in ("/usr/share", "/usr/local/share", "/opt", "/app", "/usr/lib", "/usr/local/lib")]
+        bases += [Path(x) for x in extra if x and x not in ("/", "/proc", "/sys", "/dev")]
+        candidates = []
+        for base in bases:
+            for suffix in ("kodi/addons", "share/kodi/addons", "addons", "kodi/share/kodi/addons"):
+                for addon in ("webinterface.default", "webinterface.chorus2"):
+                    candidates.append(base / suffix / addon)
+            for addon in ("webinterface.default", "webinterface.chorus2"):
+                candidates.append(base / addon)
+        for profile in profiles():
+            for addon in ("webinterface.default", "webinterface.chorus2"):
+                candidates.append(profile / "addons" / addon)
+        emit(candidates, chorus)
+PY
+probe_code=$(cat "$tmp/discover.py")
+docker_probe() {
+    local name="$1" kind="$2" explicit="$3"
+    local mounts=()
+    mapfile -t mounts < <(docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$name" 2>/dev/null)
+    docker exec -u 0 "$name" python3 -c "$probe_code" "$kind" "$explicit" "${mounts[@]}" 2>/dev/null
+}
+choose() {
+    local label="$1"; shift
+    local options=("$@") item
+    if ((${#options[@]} == 1)); then printf '%s\n' "${options[0]}"; return; fi
+    if ((${#options[@]} > 1)) && [[ -t 0 ]]; then
+        PS3="Select $label: "
+        select item in "${options[@]}"; do [[ -n "$item" ]] && { printf '%s\n' "$item"; return; }; done
+    fi
+    if ((${#options[@]} > 1)); then printf 'ERROR: multiple %s candidates; specify an explicit option.\n' "$label" >&2; else printf 'ERROR: no %s found; specify an explicit option.\n' "$label" >&2; fi
+    return 1
+}
 native=()
-if [[ -n "$root" && "$mode" != docker ]]; then
-    [[ -f "$root/index.html" && -f "$root/js/kodi-webinterface.js" ]] && native+=("$root")
-else
-    for d in /usr/share/kodi/addons/webinterface.default /usr/local/share/kodi/addons/webinterface.default /opt/kodi/share/kodi/addons/webinterface.default; do
-        [[ -f "$d/index.html" && -f "$d/js/kodi-webinterface.js" ]] && native+=("$d")
-    done
+if [[ "$mode" != docker ]] && command -v python3 >/dev/null 2>&1; then
+    mapfile -t native < <(python3 "$tmp/discover.py" root "$root")
 fi
 docker_candidates=()
 if [[ "$mode" != native && -z "$container" ]] && command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+    # Prefer Kodi-related names/images but also test other images, since users
+    # can rename containers or build their own. Unrelated probe errors are silent.
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
-        if docker exec "$name" /bin/sh -c 'test -f "$1" && test -f "$2"' sh "${root:-/usr/share/kodi/addons/webinterface.default}/index.html" "${root:-/usr/share/kodi/addons/webinterface.default}/js/kodi-webinterface.js" 2>/dev/null; then
-            docker_candidates+=("$name")
-        fi
+        found=$(docker_probe "$name" root "$root") || continue
+        [[ -n "$found" ]] && docker_candidates+=("$name")
     done < <(docker ps --format '{{.Names}}')
 fi
 if [[ "$mode" == auto ]]; then
     if ((${#native[@]} && ${#docker_candidates[@]})); then
-        if [[ ! -t 0 ]]; then echo "ERROR: both installation types found; specify --native or --docker"; exit 1; fi
-        read -r -p "Install on native Linux or Docker? [native/docker] " mode
-        [[ "$mode" == native || "$mode" == docker ]] || { echo "ERROR: invalid mode"; exit 2; }
+        mode=$(choose "installation mode" native docker)
     elif ((${#native[@]})); then mode=native
     elif ((${#docker_candidates[@]})); then mode=docker
-    else echo "ERROR: no compatible Kodi installation found; specify --native --root PATH or --container NAME"; exit 1
+    else
+        if [[ -t 0 ]]; then
+            mode=$(choose "installation mode (manual)" native docker)
+            if [[ "$mode" == docker ]]; then
+                read -r -p "Docker container name: " container
+                [[ -n "$container" ]] || exit 1
+            fi
+        else echo "ERROR: no compatible Kodi installation found; specify --native --root PATH or --container NAME"; exit 1
+        fi
     fi
 fi
-if ((remove)); then action=--remove; else action="$url"; fi
-if [[ "$mode" == native ]]; then
-    if [[ -z "$root" ]]; then
-        if ((${#native[@]} != 1)); then echo "ERROR: specify --root for your Chorus2 installation"; exit 1; fi
-        root="${native[0]}"
+resolve_path() {
+    local kind="$1" supplied="$2" result=""
+    local options=()
+    if [[ "$mode" == docker ]]; then
+        result=$(docker_probe "$container" "$kind" "$supplied") || true
+    else
+        result=$(python3 "$tmp/discover.py" "$kind" "$supplied")
     fi
-    [[ -f "$root/index.html" && -f "$root/js/kodi-webinterface.js" ]] || { echo "ERROR: invalid Chorus2 root"; exit 1; }
-    # Under sudo use the invoking user's home rather than root's profile.
-    if [[ -z "$profile" ]]; then
-        home="$HOME"
-        if [[ -n "${SUDO_USER:-}" ]] && command -v getent >/dev/null; then
-            home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+    if [[ -n "$result" ]]; then mapfile -t options <<< "$result"; fi
+    if ((${#options[@]} == 0)) && [[ -t 0 && -z "$supplied" ]]; then
+        read -r -p "Enter Kodi $kind directory: " supplied
+        [[ -n "$supplied" ]] || return 1
+        if [[ "$mode" == docker ]]; then
+            result=$(docker_probe "$container" "$kind" "$supplied") || true
+        else result=$(python3 "$tmp/discover.py" "$kind" "$supplied"); fi
+        if [[ -n "$result" ]]; then mapfile -t options <<< "$result"; fi
+    fi
+    choose "$kind directory" "${options[@]}"
+}
+if [[ "$mode" == docker ]]; then
+    command -v docker >/dev/null || { echo "ERROR: Docker unavailable"; exit 1; }
+    if [[ -z "$container" ]]; then container=$(choose "Kodi container" "${docker_candidates[@]}"); fi
+    docker exec -u 0 "$container" python3 --version
+    echo "Docker container: $container"
+else
+    command -v python3 >/dev/null || { echo "ERROR: Python 3 required"; exit 1; }
+fi
+root=$(resolve_path root "$root")
+profile=$(resolve_path profile "$profile")
+url_file="$profile/userdata/kodi-arr-shortcut-url.txt"
+echo "Chorus2 directory: $root"
+echo "Kodi profile: $profile"
+if ((remove)); then
+    action=--remove
+else
+    if [[ -z "$url" ]]; then
+        if [[ "$mode" == docker ]]; then
+            url=$(docker exec -u 0 "$container" python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); print(p.read_text().strip() if p.is_file() else "")' "$url_file")
+        else
+            if [[ -f "$url_file" ]]; then url=$(cat "$url_file"); fi
         fi
-        profile="$home/.kodi"
+        if [[ -z "$url" && -t 0 ]]; then
+            read -r -p "Browser-reachable Kodi-arr URL (blank: browser host port 18790): " url
+        fi
     fi
-    [[ -d "$profile/userdata" ]] || { echo "ERROR: Kodi profile not found; specify --profile PATH"; exit 1; }
-    echo "Native Chorus2: $root"
-    KODI_ARR_CHORUS_ROOT="$root" KODI_ARR_URL_FILE="$profile/userdata/kodi-arr-shortcut-url.txt" bash "$tmp/99-kodi-arr-shortcut.sh" "$action"
+    action="$url"
+fi
+if [[ "$mode" == native ]]; then
+    KODI_ARR_CHORUS_ROOT="$root" KODI_ARR_URL_FILE="$url_file" bash "$tmp/99-kodi-arr-shortcut.sh" "$action"
     echo "Native Kodi package updates may overwrite the shortcut; rerun this installer after an update."
 else
-    command -v docker >/dev/null || { echo "ERROR: Docker unavailable"; exit 1; }
-    if [[ -z "$container" ]]; then
-        if ((${#docker_candidates[@]} == 1)); then container="${docker_candidates[0]}"
-        elif ((${#docker_candidates[@]} > 1)) && [[ -t 0 ]]; then
-            PS3="Select Kodi container: "
-            select container in "${docker_candidates[@]}"; do [[ -n "$container" ]] && break; done
-        else echo "ERROR: specify --container NAME (multiple or no compatible containers)"; exit 1
-        fi
-    fi
-    root="${root:-/usr/share/kodi/addons/webinterface.default}"
-    docker exec "$container" /bin/sh -c 'test -f "$1" && test -f "$2"' sh "$root/index.html" "$root/js/kodi-webinterface.js" || { echo "ERROR: Chorus2 prerequisites missing"; exit 1; }
-    docker exec "$container" python3 --version
-    echo "Docker container: $container"
     mount=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/custom-cont-init.d"}}{{if and (eq .Type "bind") .RW}}{{.Source}}{{end}}{{end}}{{end}}' "$container")
-    if ((persist || remove)); then
-        if [[ -z "$mount" || ! -d "$mount" || ! -w "$mount" ]]; then
-            echo "ERROR: writable host bind mount /custom-cont-init.d required; use --no-persist for a temporary installation" >&2
-            exit 1
-        fi
+    managed=""
+    if [[ -n "$mount" && -d "$mount" && -w "$mount" ]]; then
         managed="$mount/99-kodi-arr-shortcut.sh"
+    elif ((persist && !remove)); then
+        if [[ -t 0 ]]; then
+            read -r -p "No writable /custom-cont-init.d bind mount found. Install temporarily? [y/N] " answer
+            case "$answer" in y|Y|yes|YES) persist=0;; *) echo "ERROR: configure a supported startup hook or use --no-persist"; exit 1;; esac
+        else echo "ERROR: writable startup bind mount required; use --no-persist for temporary installation"; exit 1; fi
     fi
-    # Run the actual patcher via docker exec, not on the host filesystem.
     if ((persist && !remove)); then
-        # Persist the selected root as a shell-escaped environment value.
-        { head -n 1 "$tmp/99-kodi-arr-shortcut.sh"; printf 'export KODI_ARR_CHORUS_ROOT=%q\n' "$root"; tail -n +2 "$tmp/99-kodi-arr-shortcut.sh"; } > "$tmp/startup.sh"
+        { head -n 1 "$tmp/99-kodi-arr-shortcut.sh"; printf 'export KODI_ARR_CHORUS_ROOT=%q\nexport KODI_ARR_URL_FILE=%q\n' "$root" "$url_file"; tail -n +2 "$tmp/99-kodi-arr-shortcut.sh"; } > "$tmp/startup.sh"
+        bash -n "$tmp/startup.sh"
         if [[ -f "$managed" ]]; then
-            # Keep backups outside the init directory so they are never executed.
             backup_dir="$mount/../kodi-arr-shortcut-backups"
             mkdir -p "$backup_dir"
             cp -p "$managed" "$backup_dir/99-kodi-arr-shortcut.$(date +%Y%m%d-%H%M%S).bak"
         fi
-        docker exec -i -u 0 -e KODI_ARR_CHORUS_ROOT="$root" "$container" bash -s -- "$action" < "$tmp/99-kodi-arr-shortcut.sh"
+    fi
+    docker exec -i -u 0 -e KODI_ARR_CHORUS_ROOT="$root" -e KODI_ARR_URL_FILE="$url_file" "$container" bash -s -- "$action" < "$tmp/99-kodi-arr-shortcut.sh"
+    if ((remove)); then
+        if [[ -n "$managed" ]]; then rm -f "$managed"; fi
+        echo "Removed managed shortcut; remove any separately configured startup hook."
+    elif ((persist)); then
         install -m 755 "$tmp/startup.sh" "$managed"
         echo "Persistent startup installer: $managed"
     else
-        docker exec -i -u 0 -e KODI_ARR_CHORUS_ROOT="$root" "$container" bash -s -- "$action" < "$tmp/99-kodi-arr-shortcut.sh"
-        if ((remove)); then
-            rm -f "$managed"
-            echo "Removed managed startup installer."
-        else
-            echo "WARNING: temporary install; container recreation removes changes."
-        fi
+        echo "WARNING: temporary install; container recreation removes changes."
     fi
 fi
 echo "PASS: operation completed; hard-refresh the Kodi WebUI."

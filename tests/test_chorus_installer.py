@@ -43,3 +43,19 @@ class ChorusInstallerTests(unittest.TestCase):
             self.assertNotIn("js/kodi-arr-shortcut.js", index.read_text())
             self.assertNotIn(r"\n", index.read_text())
             self.assertEqual(bundle.read_text(), "// original")
+
+    def test_host_setup_explicit_native_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            root = base / "custom chorus"
+            (root / "js").mkdir(parents=True)
+            (root / "index.html").write_text('<script src="js/kodi-webinterface.js"></script>')
+            (root / "js/kodi-webinterface.js").write_text("// original")
+            profile = base / "custom profile"
+            (profile / "userdata").mkdir(parents=True)
+            url = "http://example.invalid:18790/"
+            args = ["bash", str(SETUP), "--native", "--root", str(root), "--profile", str(profile)]
+            subprocess.run(args + ["--url", url], check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual((profile / "userdata/kodi-arr-shortcut-url.txt").read_text(), url + "\n")
+            subprocess.run(args + ["--remove"], check=True, stdin=subprocess.DEVNULL)
+            self.assertFalse((root / "js/kodi-arr-shortcut.js").exists())

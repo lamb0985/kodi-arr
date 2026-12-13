@@ -206,24 +206,24 @@ BASH
 | Docker / Unraid Kodi Headless | `--docker` |
 | Specific Docker container | `--container NAME` |
 | Custom Chorus2 path | `--root PATH` |
-| Custom native Kodi profile | `--profile PATH` |
+| Custom Kodi profile (host or container) | `--profile PATH` |
 | Explicit browser-reachable kodi-arr URL | `--url URL` |
 | Temporary Docker install | `--no-persist` |
 | Remove shortcut | `--remove` |
 
 ### Native Linux
 
-Run the host setup command above with the native option, optionally specifying the Chorus2 directory and Kodi profile. Run with appropriate filesystem permissions. The installer discovers common system installation directories and uses the invoking user's Kodi profile by default. A native Kodi package update may replace the customized HTML, so rerun setup after such an update. No automatic system service is installed.
+Run the host setup command above with the native option, optionally specifying the Chorus2 directory and Kodi profile. Run with appropriate filesystem permissions. The installer discovers common system installation directories and candidate Kodi profiles, including the invoking user's home, and prompts if multiple are found. Nonstandard paths can be supplied interactively or with explicit options. A native Kodi package update may replace the customized HTML, so rerun setup after such an update. No automatic system service is installed.
 
 ### Docker / Unraid
 
-Run the host setup command above on the Docker host with the Docker option. It detects running compatible Kodi containers, prompts for selection if more than one is found, and runs the patch internally using Docker exec. No manual container shell is required.
+Run the host setup command above on the Docker host with the Docker option. It detects compatible running containers using silent Python filesystem probes, including renamed containers. It discovers Chorus2 and Kodi profile directories from common install locations, runtime home directories and inspected container mount destinations, then prompts for selection when ambiguous. Nonstandard paths can be supplied interactively or with `--root` and `--profile`. It runs the patch internally using Docker exec. No manual container shell is required.
 
 For persistence, the container must have a writable host bind mount at /custom-cont-init.d and support LinuxServer-style startup scripts. The setup installs the managed startup script there automatically. For other Docker images without this hook, use the temporary installation option or configure a suitable startup hook yourself. The underlying [startup patcher](integrations/chorus2/99-kodi-arr-shortcut.sh) remains available for advanced use inside the container; it is not the recommended host entry point.
 
 ### URL and removal
 
-Specify the actual URL accessible from the browser, especially when using reverse proxies. Without an explicit or saved URL the shortcut uses the current browser hostname and protocol with port 18790. The explicit URL is saved in the Kodi profile. Hard-refresh Chorus2 after installation.
+Specify the actual URL accessible from the browser, especially when using reverse proxies. On first interactive setup the installer prompts for the browser-reachable destination URL if none is saved or supplied. Leave it blank to use the current browser hostname and protocol with port 18790. The explicit URL is saved in the Kodi profile. Hard-refresh Chorus2 after installation.
 
 Run setup again in the same mode with the remove option to remove only the managed shortcut assets and HTML reference. Docker mode also removes the managed startup installer. Original HTML backups are retained; the original compiled JavaScript is never changed.
 
@@ -247,6 +247,8 @@ The banner and application icon incorporate original upstream Kodi, Radarr, Sona
 The container defaults to `UMASK=002`, applied before creating configuration and log directories and inherited by the Kodi-arr process. New directories created with ordinary permissions are `775`; regular files created with ordinary permissions are `664`. Explicit security permissions (such as `600` for saved settings) remain unchanged. Override the mask through the `UMASK` environment variable (quote the octal value in Compose). Existing permissions, Docker-created mount roots and permissions imposed by the host filesystem are not changed by the umask.
 
 ## Changelog
+
+- Portable Chorus2 setup: discover Kodi roots and profiles from common paths and Docker mount metadata, silence unrelated container probes, prompt for ambiguous or custom paths and initial URL, and offer temporary installation when the supported persistent startup hook is unavailable.
 
 - Default to `UMASK=002` with a validated environment override in the entrypoint, Compose and Unraid template.
 
