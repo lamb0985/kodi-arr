@@ -1,0 +1,41 @@
+{
+  "kodi_url": "http://192.168.1.15:18080/jsonrpc",
+  "kodi_user": "kodi",
+  "kodi_password": "",
+  "notification_url": "ws://192.168.1.15:9090/jsonrpc",
+  "timeout": 600,
+  "debounce": 10,
+  "allow_global_clean": false,
+  "sources": {
+    "radarr": {
+      "type": "radarr",
+      "mappings": {
+        "/data/media/movies": "nfs://192.168.1.15/mnt/user/data/media/movies"
+      }
+    },
+    "radarr4k": {
+      "type": "radarr",
+      "mappings": {
+        "/data/media/4k": "nfs://192.168.1.15/mnt/user/data/media/4k"
+      }
+    },
+    "radarr3d": {
+      "type": "radarr",
+      "mappings": {
+        "/data/media/3d": "nfs://192.168.1.15/mnt/user/data/media/3d"
+      }
+    },
+    "sonarr": {
+      "type": "sonarr",
+      "mappings": {
+        "/data/media/tv shows": "nfs://192.168.1.15/mnt/user/data/media/tv shows"
+      }
+    },
+    "lidarr": {
+      "type": "lidarr",
+      "mappings": {
+        "/data/media/music": "nfs://192.168.1.15/mnt/user/data/media/music"
+      }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+services:
+  kodi-arr:
+    image: lamb0985/kodi-arr:latest
+    container_name: kodi-arr
+    environment:
+      PUID: "1000"
+      PGID: "100"
+      TZ: America/New_York
+      REQUIRE_AUTH: "True"
+      AUTH_USER: admin
+      AUTH_PSWD: admin
+    volumes:
+      - /mnt/cache/appdata/kodi-arr:/config
+      - /mnt/user/data/media:/data/media:ro
+    ports:
+      - "18790:18790"
+    restart: unless-stopped
