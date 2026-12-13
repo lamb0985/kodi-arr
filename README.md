@@ -27,7 +27,7 @@ Startup, worker status, one-minute idle heartbeats, settings saves, webhook requ
 
 ## Automatic webhook provisioning
 
-In Settings, enter each Arr URL and API key (Arr Settings → General → Security), and a kodi-arr base URL reachable from Arr. Save settings. Test Arr / Detect Roots discovers media paths; complete their Kodi mappings and save again. Detect Existing Webhook checks for an exact URL or managed name match. Create / Update Webhook fetches the live schema, tests delivery and creates or updates the matching connection. Configure All Webhooks repeats this for each instance. Test Webhook and Remove Webhook are available separately. Only matching Webhook implementations are changed; unrelated notification connections are untouched. Multiple matches block changes. Credentials are taken from Docker environment variables. API keys are stored in the protected config file. The default provisioning mode enables import only; select the full trigger option after validation. Existing manual configuration remains supported.
+In Settings, enter each Arr URL and API key (Arr Settings → General → Security), and a kodi-arr base URL reachable from Arr. Save settings. Test API verifies unsaved connection details; Detect Root Folders discovers media paths; complete their Kodi mappings and save again. Detect Existing Webhook checks for an exact URL or managed name match. Auto-Configure Webhook fetches the live schema, tests delivery and creates or updates the matching connection. Auto-Configure All Webhooks repeats this for each instance. Test Webhook and Remove Webhook are available separately. Only matching Webhook implementations are changed; unrelated notification connections are untouched. Multiple matches block changes. Credentials are taken from Docker environment variables. API keys are stored in the protected config file. The default provisioning mode selects all supported recommended triggers; uncheck the full trigger option for import-only testing. The saved webhook is read back to verify the URL and trigger values, and any explicit disabled state is reported as a failure. Existing manual configuration remains supported.
 
 Upgrade deletion events register persistent pending notices without cleaning; playback state is captured by the existing refresh worker before its scan. Manual interaction events register attention notices without maintenance. Matching imports clear notices; uncorrelated notices remain until dismissed. Pending notices do not expire automatically.
 
@@ -153,6 +153,8 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 For Unraid Docker templates, Organizr and other dashboards, use the [PNG icon](https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png).
 
 ## Changelog
+
+- Correct webhook trigger capability mapping, enable recommended triggers by default, verify saved webhooks, and separate draft API testing from root discovery.
 
 - Automatic Arr webhook provisioning, root discovery, pending upgrade and manual interaction notices.
 

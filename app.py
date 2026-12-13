@@ -180,7 +180,7 @@ def webhook(source):
         ids = [enqueue(source, *job, cfg["debounce"]) for job in jobs]
     except (ValueError, KeyError, TypeError) as e:
         return jsonify(error=str(e)), 422
-    if ids and key and event in ("download","importcomplete","albumdownload"):
+    if ids and key and event in ("download","importcomplete","albumdownload","releaseimport"):
         with db() as c:
             c.execute("DELETE FROM notices WHERE source=? AND media=?",(source,key))
     log.info("Webhook %s %s queued=%s", source, data.get("eventType"), ids)
@@ -537,11 +537,11 @@ def arr_request(source, method, path, payload=None):
         raise RuntimeError("Arr API "+method+" "+path+" returned HTTP "+str(response.status_code))
     return response.json() if response.content else None
 
-TRIGGERS={"onDownload","onUpgrade","onRename","onMovieDelete","onMovieFileDelete","onMovieFileDeleteForUpgrade",
+TRIGGERS={"onDownload","onReleaseImport","onUpgrade","onRename","onMovieDelete","onMovieFileDelete","onMovieFileDeleteForUpgrade",
           "onSeriesDelete","onEpisodeFileDelete","onEpisodeFileDeleteForUpgrade","onArtistDelete","onAlbumDelete",
           "onTrackFileDelete","onTrackFileDeleteForUpgrade","onManualInteractionRequired"}
 
-def webhook_payload(schema,name,url,full=False):
+def webhook_payload(schema,name,url,full=True):
     import copy
     p=copy.deepcopy(schema)
     p.pop("id",None)
@@ -562,13 +562,14 @@ def webhook_payload(schema,name,url,full=False):
     for field,value in (("username",USER if AUTH else ""),("password",PASSWORD if AUTH else "")):
         if field in fields:
             fields[field]["value"]=value
-    for k,v in list(p.items()):
-        if k.startswith("on") and isinstance(v,bool):
-            support="supports"+k[2:]
-            if support in p and not p[support]:
-                p[k]=False
-            else:
-                p[k]=k in (TRIGGERS if full else {"onDownload"})
+    desired=TRIGGERS if full else {"onDownload","onReleaseImport"}
+    keys={k for k in p if k.startswith("on") and len(k)>2 and k[2].isupper()}
+    keys.update("on"+k[len("supportsOn"):] for k in p if k.startswith("supportsOn"))
+    for k in keys:
+        p[k]=k in desired and p.get("supportsOn"+k[2:],True) is not False
+    if not any(p.get(k) is True for k in ("onDownload","onReleaseImport")):
+        raise ValueError("Arr schema does not advertise a supported import trigger")
+    p["enable"]=True
     return p
 
 def webhook_matches(items,name,url):
@@ -583,6 +584,21 @@ def webhook_matches(items,name,url):
         raise ValueError("Multiple matching webhook connections; resolve duplicates in Arr first")
     return matches[0] if matches else None
 
+@app.post("/api/arr/test-draft")
+def arr_test_draft():
+    data=request.get_json(silent=True) or {}
+    try:
+        if not isinstance(data,dict) or data.get("type") not in ("radarr","sonarr","lidarr"):
+            raise ValueError("Invalid Arr application type")
+        if not all(isinstance(data.get(k),str) for k in ("arr_url","arr_api_key")):
+            raise ValueError("Enter Arr URL and API key")
+        status=arr_request(data,"GET","/system/status")
+        if str(status.get("appName","")).lower()!=data["type"]:
+            raise ValueError("Arr application type does not match")
+        return jsonify(connected=True,application=status.get("appName"),version=status.get("version"))
+    except (ValueError,RuntimeError,KeyError,TypeError,requests.RequestException):
+        return jsonify(error="API test failed: check URL, application type, API key and connectivity"),400
+
 @app.post("/api/arr/<source>/<action>")
 def arr_manage(source,action):
     s=config()["sources"].get(source)
@@ -592,7 +608,7 @@ def arr_manage(source,action):
         status=arr_request(s,"GET","/system/status")
         if str(status.get("appName","")).lower()!=s["type"]:
             raise ValueError("Arr application type could not be verified")
-        if action=="test":
+        if action in ("test","roots"):
             roots=arr_request(s,"GET","/rootfolder")
             return jsonify(connected=True,roots=[x.get("path") for x in roots if x.get("path")])
         url=checked_url(s.get("webhook_base",""))+"/webhook/"+source
@@ -611,7 +627,7 @@ def arr_manage(source,action):
         schema=next((x for x in schemas if str(x.get("implementation","")).lower()=="webhook"),None)
         if not schema:
             raise ValueError("No Webhook implementation returned by Arr")
-        full=(request.get_json(silent=True) or {}).get("full") is True
+        full=(request.get_json(silent=True) or {}).get("full",True) is True
         payload=webhook_payload(schema,source,url,full)
         arr_request(s,"POST","/notification/test",payload)
         if action=="webhook-test":
@@ -619,10 +635,27 @@ def arr_manage(source,action):
         if existing:
             payload["id"]=existing["id"]
             arr_request(s,"PUT","/notification/"+str(int(existing["id"])),payload)
+            saved_id=existing["id"]
         else:
-            arr_request(s,"POST","/notification",payload)
+            created=arr_request(s,"POST","/notification",payload)
+            saved_id=created.get("id") if isinstance(created,dict) else None
+        if saved_id is None:
+            match=webhook_matches(arr_request(s,"GET","/notification"),source,url)
+            if not match:
+                raise RuntimeError("Webhook submitted but not found on readback")
+            saved_id=match["id"]
+        saved=arr_request(s,"GET","/notification/"+str(int(saved_id)))
+        expected={k:v for k,v in payload.items() if k.startswith("on") and isinstance(v,bool)}
+        mismatch=[k for k,v in expected.items() if saved.get(k,False) is not v]
+        if saved.get("enable") is False:
+            mismatch.append("enable")
+        if mismatch:
+            raise RuntimeError("Webhook saved but verification failed: "+", ".join(sorted(mismatch)))
+        actual_url=next((x.get("value") for x in saved.get("fields",[]) if str(x.get("name","")).lower()=="url"),None)
+        if actual_url!=url:
+            raise RuntimeError("Webhook saved but URL verification failed")
         log.info("Arr webhook configured: source=%s full=%s",source,full)
-        return jsonify(configured=True,updated=bool(existing),triggers=[k for k,v in payload.items() if k.startswith("on") and v is True])
+        return jsonify(configured=True,verified=True,updated=bool(existing),triggers=[k for k,v in expected.items() if v])
     except (ValueError,RuntimeError,KeyError,TypeError,requests.RequestException) as e:
         log.warning("Arr management failed: source=%s action=%s type=%s",source,action,type(e).__name__)
         return jsonify(error=str(e) if isinstance(e,(ValueError,RuntimeError)) else "Arr request failed; check URL, key and connectivity"),400

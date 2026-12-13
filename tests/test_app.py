@@ -121,4 +121,17 @@ class Tests(unittest.TestCase):
         with db() as c:
             self.assertEqual(c.execute("SELECT kind FROM notices WHERE source='radarr'").fetchone()[0],"upgrade")
 
+    def test_support_only_schema(self):
+        from app import webhook_payload
+        schema={"implementation":"Webhook","supportsOnReleaseImport":True,"supportsOnUpgrade":True,"supportsOnRename":False,"supportsOnManualInteractionRequired":True,"supportsOnGrab":True,"fields":[{"name":"url"},{"name":"username"},{"name":"password"}]}
+        p=webhook_payload(schema,"lidarr","http://host/webhook/lidarr")
+        self.assertTrue(p["enable"])
+        self.assertTrue(p["onReleaseImport"])
+        self.assertTrue(p["onUpgrade"])
+        self.assertTrue(p["onManualInteractionRequired"])
+        self.assertFalse(p["onRename"])
+        self.assertFalse(p["onGrab"])
+        q=webhook_payload(schema,"lidarr","http://host/webhook/lidarr",False)
+        self.assertFalse(q["onUpgrade"])
+
 if __name__=="__main__": unittest.main()
