@@ -24,7 +24,7 @@
   <Config Name="WebUI Port" Target="18790" Default="18790" Mode="tcp" Description="HTTP WebUI and webhook API port." Type="Port" Display="always" Required="true" Mask="false">18790</Config>
   <Config Name="Appdata" Target="/config" Default="/mnt/cache/appdata/kodi-arr" Mode="rw" Description="Persistent settings, queue database and logs." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/kodi-arr</Config>
   <Config Name="Media" Target="/data/media" Default="/mnt/user/data/media" Mode="ro" Description="Read-only media access." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data/media</Config>
-  <Config Name="PUID" Target="PUID" Default="1000" Mode="" Description="Application user ID." Type="Variable" Display="advanced" Required="true" Mask="false">1000</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Application user ID." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Application group ID." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
   <Config Name="UMASK" Target="UMASK" Default="002" Mode="" Description="Octal creation mask. Default 002 gives new directories 775 and ordinary files 664." Type="Variable" Display="advanced" Required="false" Mask="false">002</Config>
   <Config Name="Timezone" Target="TZ" Default="America/New_York" Mode="" Description="Container timezone." Type="Variable" Display="always" Required="true" Mask="false">America/New_York</Config>
