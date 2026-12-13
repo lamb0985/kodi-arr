@@ -49,7 +49,12 @@ if arg == "--remove":
     print("Removed shortcut assets and HTML reference. Remove the persistent startup script to prevent reinstallation.")
     raise SystemExit(0)
 
-url = arg or (url_file.read_text().strip() if url_file.is_file() else "")
+saved = url_file.read_text().strip() if url_file.is_file() else ""
+url = arg or saved
+while url.endswith(r"\n"):
+    url = url[:-2].rstrip()
+if url != (arg or saved):
+    print("PASS: Repaired legacy literal newline in destination URL")
 if url:
     u = urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or any(c.isspace() or ord(c)<32 for c in url):
@@ -122,12 +127,15 @@ artwork = base64.b64decode("PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmci
 atomic(icon, artwork)
 legacy_icon.unlink(missing_ok=True)
 atomic(script, javascript.encode())
-if url and arg:
+if url and (arg or saved != url):
     url_file.parent.mkdir(parents=True, exist_ok=True)
-    atomic(url_file, (url+"\\n").encode(), 0o644)
+    atomic(url_file, (url+"\n").encode(), 0o644)
+    if url_file.read_text() != url + "\n":
+        raise SystemExit("ERROR: Persistent URL verification failed")
 if updated != html:
     atomic(index, updated.encode(), index.stat().st_mode & 0o777)
 assert index.read_text().count(tag) == 1
+assert json.dumps(url) in script.read_text(), "Shortcut destination verification failed"
 print("PASS: Icon-only kodi-arr shortcut installed with official upstream icons")
 print("PASS: Destination "+(url or "current browser host, port 18790"))
 print("PASS: Original Chorus2 JavaScript unchanged")

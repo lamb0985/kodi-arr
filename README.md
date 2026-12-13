@@ -159,7 +159,46 @@ GitHub Actions tests normalization, queue merging and authentication before buil
 
 Add the updated Kodi-arr composite icon as an external link in Kodi's existing Chorus2 web interface. This does not replace Chorus2, modify its compiled JavaScript, or redirect Kodi maintenance actions.
 
-**Download:** [Host-side setup.sh](integrations/chorus2/setup.sh) (use GitHub's Raw download). Run it on the Linux host, not inside the Kodi container. Bash and Python 3 are required for native mode; Docker mode uses Python 3 inside Kodi. The installer is self-contained and includes the updated composite icon.
+**Install or repair directly from the host terminal:** Paste the following block on the Linux or Docker host. It retrieves and executes the current [host-side installer](integrations/chorus2/setup.sh), with no manual download or container shell required. It automatically repairs the legacy literal newline in saved URLs. Add options to the `bash "$tmp"` invocation to select a container, mode or URL. Bash and Python 3 are required for native mode; Docker mode uses Python 3 inside Kodi.
+
+```bash
+bash <<'BASH'
+log=$(mktemp /tmp/kodi-arr-setup.XXXXXX) || exit 1
+(
+    set -euo pipefail
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    curl -fsSL --max-time 60 https://raw.githubusercontent.com/lamb0985/kodi-arr/main/integrations/chorus2/setup.sh -o "$tmp"
+    bash -n "$tmp"
+    bash "$tmp" </dev/tty
+) 2>&1 | tee "$log"
+status=${PIPESTATUS[0]}
+echo "Exit status: $status" | tee -a "$log"
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null && wl-copy < "$log"; then
+    echo "PASS: Wayland clipboard copied."
+elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null && xclip -selection clipboard < "$log"; then
+    echo "PASS: X11 clipboard copied."
+elif [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null && xsel --clipboard --input < "$log"; then
+    echo "PASS: X11 clipboard copied."
+elif command -v pbcopy >/dev/null && pbcopy < "$log"; then
+    echo "PASS: macOS clipboard copied."
+elif command -v clip.exe >/dev/null && clip.exe < "$log"; then
+    echo "PASS: Windows clipboard copied."
+elif command -v powershell.exe >/dev/null && powershell.exe -NoProfile -Command 'Set-Clipboard -Value ([Console]::In.ReadToEnd())' < "$log"; then
+    echo "PASS: PowerShell clipboard copied."
+elif command -v base64 >/dev/null && [ -w /dev/tty ]; then
+    if printf '\033]52;c;%s\007' "$(base64 < "$log" | tr -d '\r\n')" > /dev/tty; then
+        echo "OSC52 sent; clipboard acceptance unverified."
+    else
+        echo "ERROR: OSC52 transfer failed."
+    fi
+else
+    echo "ERROR: All clipboard methods failed."
+fi
+echo "Complete stdout/stderr: $log"
+exit "$status"
+BASH
+```
 
 | Installation | Setup options |
 | --- | --- |
@@ -174,11 +213,11 @@ Add the updated Kodi-arr composite icon as an external link in Kodi's existing C
 
 ### Native Linux
 
-Run the downloaded setup.sh with the native option, optionally specifying the Chorus2 directory and Kodi profile. Run with appropriate filesystem permissions. The installer discovers common system installation directories and uses the invoking user's Kodi profile by default. A native Kodi package update may replace the customized HTML, so rerun setup after such an update. No automatic system service is installed.
+Run the host setup command above with the native option, optionally specifying the Chorus2 directory and Kodi profile. Run with appropriate filesystem permissions. The installer discovers common system installation directories and uses the invoking user's Kodi profile by default. A native Kodi package update may replace the customized HTML, so rerun setup after such an update. No automatic system service is installed.
 
 ### Docker / Unraid
 
-Run the downloaded setup.sh on the Docker host with the Docker option. It detects running compatible Kodi containers, prompts for selection if more than one is found, and runs the patch internally using Docker exec. No manual container shell is required.
+Run the host setup command above on the Docker host with the Docker option. It detects running compatible Kodi containers, prompts for selection if more than one is found, and runs the patch internally using Docker exec. No manual container shell is required.
 
 For persistence, the container must have a writable host bind mount at /custom-cont-init.d and support LinuxServer-style startup scripts. The setup installs the managed startup script there automatically. For other Docker images without this hook, use the temporary installation option or configure a suitable startup hook yourself. The underlying [startup patcher](integrations/chorus2/99-kodi-arr-shortcut.sh) remains available for advanced use inside the container; it is not the recommended host entry point.
 
@@ -204,6 +243,8 @@ The banner and application icon incorporate original upstream Kodi, Radarr, Sona
 - [Lidarr artwork](https://github.com/Lidarr/Lidarr/blob/develop/Logo/256.png)
 
 ## Changelog
+
+- Fix Chorus2 Docker filesystem checks, repair malformed persisted URLs automatically, verify destination readback, and provide a paste-ready host CLI installation command.
 
 - Redesign the dashboard with responsive navigation, grouped status cards, configuration and attention panels, and maintenance tiles. Use white Kodi-arr lettering and original upstream artwork in the banner, app icon and Chorus2 shortcut.
 
