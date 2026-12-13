@@ -237,11 +237,21 @@ class Kodi:
                 path = source.get("file")
                 if not isinstance(path,str) or not path:
                     raise RuntimeError("Kodi returned an invalid source path")
+                scheme = urlsplit(path).scheme.lower()
+                if scheme in {"addons","plugin","videodb","musicdb"}:
+                    log.info("Clean preflight skipping Kodi virtual source (%s)",scheme)
+                    continue
                 roots.add(path)
         except Exception as e:
             log.warning("Clean blocked: cannot enumerate Kodi %s sources (%s)",media,type(e).__name__)
             raise RuntimeError("Clean blocked: cannot enumerate Kodi "+media+" sources") from e
+        if not roots:
+            raise RuntimeError("Clean blocked: no physical media roots to verify")
         for root in sorted(roots):
+            scheme = urlsplit(root).scheme.lower()
+            if scheme and scheme not in {"nfs","smb","file","special","multipath","ftp","ftps","sftp","dav","davs","http","https","upnp"}:
+                log.warning("Clean blocked: unsupported media source protocol: %s",scheme)
+                raise RuntimeError("Clean blocked: unsupported media source protocol: "+scheme)
             # A successful but empty listing could be an unmounted filesystem.
             # Fail closed, even for an intentionally empty root.
             safe = re.sub(r"(://)[^/]*@",r"\1[redacted]@",root)

@@ -134,4 +134,39 @@ class Tests(unittest.TestCase):
         q=webhook_payload(schema,"lidarr","http://host/webhook/lidarr",False)
         self.assertFalse(q["onUpgrade"])
 
+    def test_clean_skips_virtual_sources(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi({**DEFAULT,"sources":{"radarr4k":self.source}})
+        virtual=["addons://sources/video/","plugin://example/","videodb://movies/","musicdb://artists/"]
+        k.rpc=Mock(side_effect=[{"sources":[{"file":p} for p in virtual]+[{"file":"nfs://host/media/other"}]},{"files":[{"file":"a"}]},{"files":[{"file":"b"}]}])
+        try:
+            k.verify_clean_sources("VideoLibrary")
+            self.assertEqual(k.rpc.call_count,3)
+            self.assertEqual({c.args[1]["directory"] for c in k.rpc.call_args_list[1:]},{"nfs://host/media/4k","nfs://host/media/other"})
+        finally:
+            k.close()
+
+    def test_clean_virtual_only_without_mappings_blocked(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi(DEFAULT)
+        k.rpc=Mock(return_value={"sources":[{"file":"addons://sources/video/"}]})
+        try:
+            with self.assertRaisesRegex(RuntimeError,"no physical media roots"):
+                k.verify_clean_sources("VideoLibrary")
+        finally:
+            k.close()
+
+    def test_clean_virtual_does_not_bypass_missing_mapping(self):
+        from app import Kodi, DEFAULT
+        from unittest.mock import Mock
+        k=Kodi({**DEFAULT,"sources":{"radarr4k":self.source}})
+        k.rpc=Mock(side_effect=[{"sources":[{"file":"addons://sources/video/"}]},{"files":[]}])
+        try:
+            with self.assertRaisesRegex(RuntimeError,"source unavailable or empty"):
+                k.verify_clean_sources("VideoLibrary")
+        finally:
+            k.close()
+
 if __name__=="__main__": unittest.main()
