@@ -1,5 +1,5 @@
 FROM python:3.12-slim
-ENV PYTHONUNBUFFERED=1 CONFIG_DIR=/config PUID=1000 PGID=100
+ENV PYTHONUNBUFFERED=1 CONFIG_DIR=/config PUID=1000 PGID=100 UMASK=002
 LABEL org.opencontainers.image.title="kodi-arr" org.opencontainers.image.source="https://github.com/lamb0985/kodi-arr" net.unraid.docker.icon="https://raw.githubusercontent.com/lamb0985/kodi-arr/main/static/icon.png"
 WORKDIR /app
 COPY requirements.txt .

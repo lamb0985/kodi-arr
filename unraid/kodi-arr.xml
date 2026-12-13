@@ -26,6 +26,7 @@
   <Config Name="Media" Target="/data/media" Default="/mnt/user/data/media" Mode="ro" Description="Read-only media access." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data/media</Config>
   <Config Name="PUID" Target="PUID" Default="1000" Mode="" Description="Application user ID." Type="Variable" Display="advanced" Required="true" Mask="false">1000</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Application group ID." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="002" Mode="" Description="Octal creation mask. Default 002 gives new directories 775 and ordinary files 664." Type="Variable" Display="advanced" Required="false" Mask="false">002</Config>
   <Config Name="Timezone" Target="TZ" Default="America/New_York" Mode="" Description="Container timezone." Type="Variable" Display="always" Required="true" Mask="false">America/New_York</Config>
   <Config Name="Require Authentication" Target="REQUIRE_AUTH" Default="True" Mode="" Description="True or False; protect WebUI, API and webhooks." Type="Variable" Display="always" Required="true" Mask="false">True</Config>
   <Config Name="Username" Target="AUTH_USER" Default="admin" Mode="" Description="HTTP Basic authentication username." Type="Variable" Display="always" Required="true" Mask="false">admin</Config>

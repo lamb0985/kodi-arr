@@ -5,6 +5,7 @@ services:
     environment:
       PUID: "1000"
       PGID: "100"
+      UMASK: "002"
       TZ: America/New_York
       REQUIRE_AUTH: "True"
       AUTH_USER: admin

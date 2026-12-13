@@ -242,7 +242,13 @@ The banner and application icon incorporate original upstream Kodi, Radarr, Sona
 - [Sonarr artwork](https://github.com/Sonarr/Sonarr/blob/develop/Logo/256.png)
 - [Lidarr artwork](https://github.com/Lidarr/Lidarr/blob/develop/Logo/256.png)
 
+## File permissions
+
+The container defaults to `UMASK=002`, applied before creating configuration and log directories and inherited by the Kodi-arr process. New directories created with ordinary permissions are `775`; regular files created with ordinary permissions are `664`. Explicit security permissions (such as `600` for saved settings) remain unchanged. Override the mask through the `UMASK` environment variable (quote the octal value in Compose). Existing permissions, Docker-created mount roots and permissions imposed by the host filesystem are not changed by the umask.
+
 ## Changelog
+
+- Default to `UMASK=002` with a validated environment override in the entrypoint, Compose and Unraid template.
 
 - Correct the Chorus2 HTML bundle-reference regular expression and HTML insertion newline; retain the installation, repair, repeat and removal regression tests.
 
