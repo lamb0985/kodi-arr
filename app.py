@@ -573,6 +573,13 @@ def dismiss_job(job_id):
     log.info("Dismissed failed job %s: %s",job_id,bool(n))
     return jsonify(dismissed=bool(n))
 
+@app.post("/api/jobs/retry-all")
+def retry_all():
+    with db() as c:
+        n=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL WHERE state='failed' AND dismissed IS NULL",(time.time(),)).rowcount
+    log.info("Requeued %s unresolved failed jobs",n)
+    return jsonify(requeued=n)
+
 @app.post("/api/jobs/dismiss-all")
 def dismiss_all():
     with db() as c:
@@ -614,8 +621,8 @@ def put_settings():
             raise ValueError("Invalid settings types")
         if not 10 <= cfg["timeout"] <= 3600 or not 0 <= cfg["debounce"] <= 300 or type(cfg["allow_global_clean"]) is not bool:
             raise ValueError("Invalid timeout, debounce or clean setting")
-        if type(cfg["history_retention_days"]) is not int or not 0 <= cfg["history_retention_days"] <= 3650:
-            raise ValueError("History retention must be 0–3650 days (0 keeps history indefinitely)")
+        if type(cfg["history_retention_days"]) not in (int,float) or not 0 <= cfg["history_retention_days"] <= 3650:
+            raise ValueError("History retention must be 0–3650 days, including fractional days (0 keeps history indefinitely)")
         for name,s in cfg["sources"].items():
             if not re.fullmatch(r"[A-Za-z0-9_-]+",name) or not isinstance(s,dict) or s["type"] not in ("radarr","sonarr","lidarr") or not isinstance(s["mappings"],dict) or not s["mappings"]:
                 raise ValueError("Invalid source")

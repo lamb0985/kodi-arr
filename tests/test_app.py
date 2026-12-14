@@ -338,4 +338,33 @@ class Tests(unittest.TestCase):
             process(job,{**DEFAULT,"sources":{"radarr4k":self.source}})
         k.operate.assert_called_once_with("VideoLibrary","Clean",directory,"movies")
 
+    def test_fractional_retention_and_retry_all(self):
+        import time
+        from app import DEFAULT, prune_history
+        client=app.test_client()
+        auth=("admin","admin")
+        headers={"X-Kodi-Arr":"1"}
+        cfg={**DEFAULT,"history_retention_days":5/1440}
+        previous=client.get("/api/settings",auth=auth).json
+        ids={}
+        try:
+            self.assertEqual(client.put("/api/settings",json=cfg,auth=auth,headers=headers).status_code,200)
+            self.assertEqual(client.get("/api/settings",auth=auth).json["history_retention_days"],5/1440)
+            now=time.time()
+            with db() as c:
+                for key,state,dismissed,age in (("old","completed",None,600),("new","completed",None,60),("failed","failed",None,600),("dismissed","failed",now-60,60),("running","running",None,600)):
+                    ids[key]=c.execute("INSERT INTO jobs(source,library,kind,directory,expected,state,due,created,finished,dismissed,attempts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",("retention-retry-test","VideoLibrary","scan","/test","[]",state,now,now-age,now-age,dismissed,5)).lastrowid
+                prune_history(c,5/1440)
+                self.assertIsNone(c.execute("SELECT id FROM jobs WHERE id=?",(ids["old"],)).fetchone())
+                self.assertIsNotNone(c.execute("SELECT id FROM jobs WHERE id=?",(ids["new"],)).fetchone())
+            self.assertEqual(client.post("/api/jobs/retry-all",json={},auth=auth,headers=headers).status_code,200)
+            with db() as c:
+                self.assertEqual(tuple(c.execute("SELECT state,attempts,finished FROM jobs WHERE id=?",(ids["failed"],)).fetchone()),("queued",0,None))
+                self.assertEqual(c.execute("SELECT state FROM jobs WHERE id=?",(ids["dismissed"],)).fetchone()[0],"failed")
+                self.assertEqual(c.execute("SELECT state FROM jobs WHERE id=?",(ids["running"],)).fetchone()[0],"running")
+        finally:
+            with db() as c:
+                c.execute("DELETE FROM jobs WHERE source='retention-retry-test'")
+            client.put("/api/settings",json=previous,auth=auth,headers=headers)
+
 if __name__=="__main__": unittest.main()
