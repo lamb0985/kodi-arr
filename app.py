@@ -366,44 +366,68 @@ def missing_paths(k, library, directory, expected):
     found = {unquote(x.get("file", "")) for x in k.records(library, directory)}
     return [p for p in expected if unquote(p) not in found]
 
-def movie_source_root(cfg, source, directory):
-    # Never fall back to a global scan or to an unrelated library.
-    roots = cfg["sources"].get(source, {}).get("mappings", {}).values()
-    path = unquote(directory).rstrip("/")
-    matches = [root for root in roots
-               if path.startswith(unquote(root).rstrip("/") + "/")]
-    return max(matches, key=lambda root: len(unquote(root)), default="").rstrip("/") + "/" if matches else None
+def refresh_scan_directory(k, directory, expected):
+    # Kodi Exists() can trust a stale cached parent listing. GetDirectory
+    # with media=files refreshes ordinary VFS directory cache entries.
+    # List only the direct parent and the directories containing expected
+    # files; never issue a scan against the parent or walk sibling folders.
+    target = directory.rstrip("/")
+    parent = target.rsplit("/", 1)[0] + "/" if "/" in target else "/"
+    def listing(path):
+        result = k.rpc("Files.GetDirectory", {"directory":path,"media":"files"})
+        entries = result.get("files")
+        if not isinstance(entries, list):
+            raise RuntimeError("Invalid Kodi VFS directory listing: " + path)
+        return entries
+    log.info("Refreshing Kodi parent directory listing: %s", parent)
+    entries = listing(parent)
+    if not any(unquote(x.get("file","")).rstrip("/") == unquote(target)
+               and x.get("filetype") == "directory" for x in entries):
+        raise RuntimeError("Target directory not visible through Kodi VFS: " + directory)
+    groups = {directory: []}
+    for file in expected:
+        folder = file.rsplit("/", 1)[0] + "/"
+        if not unquote(file).startswith(unquote(directory)):
+            raise RuntimeError("Expected file outside targeted directory")
+        groups.setdefault(folder, []).append(file)
+    for folder, files in groups.items():
+        entries = listing(folder)
+        visible = {unquote(x.get("file","")) for x in entries}
+        missing = [file for file in files if unquote(file) not in visible]
+        if missing:
+            raise RuntimeError("Media files not visible through Kodi VFS: " + str(missing))
+    log.info("Kodi target and expected files visible: %s (%s files)", directory, len(expected))
 
 def scan_and_verify(k, cfg, job, expected):
     directory, library, kind = job["directory"], job["library"], job["kind"]
-    family = cfg["sources"].get(job["source"], {}).get("type")
-    # A previous source scan may already have imported other queued movies.
-    # Always verify the exact expected paths; do not treat an ACK as indexing.
-    if family == "radarr" and kind == "scan" and expected:
-        if not missing_paths(k, library, directory, expected):
-            log.info("Movie import already indexed: %s", directory)
+    source = cfg["sources"].get(job["source"], {})
+    family = source.get("type")
+    targeted = family in ("radarr","sonarr","lidarr")
+    if targeted:
+        # Fail closed for malformed webhook jobs; never broaden an Arr scan.
+        target = unquote(directory).rstrip("/")
+        roots = [unquote(root).rstrip("/") for root in source.get("mappings", {}).values()]
+        if not target or not any(target.startswith(root + "/") for root in roots) or target in roots:
+            raise RuntimeError("Refusing non-targeted Arr scan: " + directory)
+        if kind == "scan" and expected and not missing_paths(k, library, directory, expected):
+            log.info("Import already indexed: %s", directory)
             return
+        k.wait_idle()
+        refresh_scan_directory(k, directory, expected)
     k.operate(library, "Scan", directory)
     if not expected:
         return
     missing = missing_paths(k, library, directory, expected)
-    if missing and family == "radarr" and library == "VideoLibrary":
-        root = movie_source_root(cfg, job["source"], directory)
-        if root:
-            # Kodi can finish a narrowly targeted movie-folder scan without
-            # discovering anything. Check the actual media through Kodi VFS
-            # before falling back to the mapped movie source.
-            listing = k.rpc("Files.GetDirectory", {"directory": directory, "media": "files"})
-            files = {unquote(x.get("file", "")) for x in listing.get("files", [])}
-            inaccessible = [p for p in missing if unquote(p) not in files]
-            if inaccessible:
-                raise RuntimeError("Movie files not visible through Kodi VFS: " + str(inaccessible))
-            log.warning("Movie folder scan did not index expected files; scanning mapped source %s", root)
-            k.operate(library, "Scan", root)
-            missing = missing_paths(k, library, directory, expected)
+    if missing and targeted:
+        log.warning("Targeted scan incomplete; refreshing cache and retrying same directory: %s", directory)
+        k.wait_idle()
+        refresh_scan_directory(k, directory, expected)
+        k.operate(library, "Scan", directory)
+        missing = missing_paths(k, library, directory, expected)
     if missing:
         label = "New import" if kind == "scan" else "Replacement"
         raise RuntimeError(label + " not indexed: " + str(missing))
+    log.info("Expected media paths indexed: %s", directory)
 
 def process(job, cfg):
     k = Kodi(cfg)

@@ -222,17 +222,48 @@ class Tests(unittest.TestCase):
         self.assertEqual(normalize({**p,"eventType":"MovieDelete","deletedFiles":False},self.source),[])
         self.assertEqual(normalize({**p,"eventType":"Rename"},self.source)[0][1],"refresh")
 
-    def test_movie_import_falls_back_to_mapped_source(self):
+    def target_mock(self, directory, file):
+        from unittest.mock import Mock
+        k=Mock()
+        parent=directory.rstrip("/").rsplit("/",1)[0]+"/"
+        def listing(method, params):
+            self.assertEqual(method,"Files.GetDirectory")
+            self.assertEqual(params["media"],"files")
+            if params["directory"] == parent:
+                return {"files":[{"file":directory,"filetype":"directory"}]}
+            if params["directory"] == file.rsplit("/",1)[0]+"/":
+                return {"files":[{"file":file,"filetype":"file"}]}
+            if params["directory"] == directory:
+                return {"files":[]}
+            raise AssertionError("Unexpected listing: "+params["directory"])
+        k.rpc.side_effect=listing
+        return k
+
+    def test_targeted_import_refreshes_parent_before_scan(self):
         from app import scan_and_verify
-        from unittest.mock import Mock, call
+        from unittest.mock import call
+        for family, library, relative in (("radarr","VideoLibrary","new.mkv"),("sonarr","VideoLibrary","Season 01/new.mkv"),("lidarr","AudioLibrary","new.flac")):
+            with self.subTest(family=family):
+                directory="nfs://host/media/4k/Title/"
+                file=directory+relative
+                k=self.target_mock(directory,file)
+                k.records.side_effect=[[], [{"file":file}]]
+                source={**self.source,"type":family}
+                scan_and_verify(k,{"sources":{"arr":source}},{"source":"arr","library":library,"kind":"scan","directory":directory},[file])
+                k.operate.assert_called_once_with(library,"Scan",directory)
+                self.assertLess(k.method_calls.index(call.rpc("Files.GetDirectory",{"directory":"nfs://host/media/4k/","media":"files"})),k.method_calls.index(call.operate(library,"Scan",directory)))
+
+    def test_movie_import_retries_only_target(self):
+        from app import scan_and_verify
+        from unittest.mock import call
         directory="nfs://host/media/4k/Movie/"
         file=directory+"new.mkv"
-        k=Mock()
+        k=self.target_mock(directory,file)
         k.records.side_effect=[[], [], [{"file":file}]]
-        k.rpc.return_value={"files":[{"file":file}]}
         job={"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory}
         scan_and_verify(k,{"sources":{"radarr4k":self.source}},job,[file])
-        self.assertEqual(k.operate.call_args_list,[call("VideoLibrary","Scan",directory),call("VideoLibrary","Scan","nfs://host/media/4k/")])
+        self.assertEqual(k.operate.call_args_list,[call("VideoLibrary","Scan",directory)]*2)
+        self.assertEqual(k.rpc.call_count,4)
 
     def test_movie_import_already_indexed_skips_scan(self):
         from app import scan_and_verify
@@ -243,32 +274,59 @@ class Tests(unittest.TestCase):
         k.records.return_value=[{"file":file}]
         scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory},[file])
         k.operate.assert_not_called()
+        k.rpc.assert_not_called()
 
-    def test_movie_import_missing_vfs_file_fails_without_root_scan(self):
+    def test_movie_import_missing_directory_fails_before_scan(self):
         from app import scan_and_verify
         from unittest.mock import Mock
         directory="nfs://host/media/4k/Movie/"
         k=Mock()
         k.records.return_value=[]
         k.rpc.return_value={"files":[]}
-        with self.assertRaisesRegex(RuntimeError,"not visible through Kodi VFS"):
+        with self.assertRaisesRegex(RuntimeError,"Target directory not visible"):
             scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory},[directory+"new.mkv"])
-        k.operate.assert_called_once_with("VideoLibrary","Scan",directory)
+        k.operate.assert_not_called()
+
+    def test_movie_import_missing_file_fails_before_scan(self):
+        from app import scan_and_verify
+        from unittest.mock import Mock
+        directory="nfs://host/media/4k/Movie/"
+        k=Mock()
+        k.records.return_value=[]
+        k.rpc.side_effect=[{"files":[{"file":directory,"filetype":"directory"}]},{"files":[]}]
+        with self.assertRaisesRegex(RuntimeError,"Media files not visible"):
+            scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory},[directory+"new.mkv"])
+        k.operate.assert_not_called()
+
+    def test_arr_source_root_scan_rejected(self):
+        from app import scan_and_verify
+        from unittest.mock import Mock
+        k=Mock()
+        with self.assertRaisesRegex(RuntimeError,"Refusing non-targeted"):
+            scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":"nfs://host/media/4k/"},[])
+        k.operate.assert_not_called()
 
     def test_upgrade_failure_never_cleans(self):
         from app import process, DEFAULT
-        from unittest.mock import Mock, patch, call
+        from unittest.mock import patch, call
         import json
         directory="nfs://host/media/4k/Movie/"
         file=directory+"new.mkv"
-        k=Mock()
+        k=self.target_mock(directory,file)
         k.records.return_value=[]
-        k.rpc.return_value={"files":[{"file":file}]}
         job={"id":-1,"source":"radarr4k","library":"VideoLibrary","kind":"refresh","directory":directory,"expected":json.dumps([file]),"snapshot":"[]"}
         with patch("app.Kodi",return_value=k):
             with self.assertRaisesRegex(RuntimeError,"Replacement not indexed"):
                 process(job,{**DEFAULT,"sources":{"radarr4k":self.source}})
-        self.assertEqual(k.operate.call_args_list,[call("VideoLibrary","Scan",directory),call("VideoLibrary","Scan","nfs://host/media/4k/")])
+        self.assertEqual(k.operate.call_args_list,[call("VideoLibrary","Scan",directory)]*2)
+
+    def test_manual_scan_unchanged(self):
+        from app import scan_and_verify, DEFAULT
+        from unittest.mock import Mock
+        k=Mock()
+        scan_and_verify(k,DEFAULT,{"source":"manual","library":"VideoLibrary","kind":"scan","directory":""},[])
+        k.operate.assert_called_once_with("VideoLibrary","Scan","")
+        k.rpc.assert_not_called()
 
     def test_movie_delete_only_cleans(self):
         from app import process, DEFAULT
