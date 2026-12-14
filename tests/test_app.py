@@ -213,4 +213,71 @@ class Tests(unittest.TestCase):
             with db() as c:
                 c.execute("DELETE FROM jobs WHERE source='history-test'")
 
+
+    def test_new_movie_and_deletion_routing(self):
+        p={"eventType":"Download","isUpgrade":False,"movie":{"folderPath":"/data/media/4k/Movie"},"movieFile":{"relativePath":"new.mkv"}}
+        self.assertEqual(normalize(p,self.source),[("VideoLibrary","scan","nfs://host/media/4k/Movie/",["nfs://host/media/4k/Movie/new.mkv"])])
+        self.assertEqual(normalize({**p,"eventType":"ReleaseImport"},self.source),normalize(p,self.source))
+        self.assertEqual(normalize({**p,"eventType":"MovieDelete","deletedFiles":True},self.source),[("VideoLibrary","clean","nfs://host/media/4k/Movie/",[])])
+        self.assertEqual(normalize({**p,"eventType":"MovieDelete","deletedFiles":False},self.source),[])
+        self.assertEqual(normalize({**p,"eventType":"Rename"},self.source)[0][1],"refresh")
+
+    def test_movie_import_falls_back_to_mapped_source(self):
+        from app import scan_and_verify
+        from unittest.mock import Mock, call
+        directory="nfs://host/media/4k/Movie/"
+        file=directory+"new.mkv"
+        k=Mock()
+        k.records.side_effect=[[], [], [{"file":file}]]
+        k.rpc.return_value={"files":[{"file":file}]}
+        job={"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory}
+        scan_and_verify(k,{"sources":{"radarr4k":self.source}},job,[file])
+        self.assertEqual(k.operate.call_args_list,[call("VideoLibrary","Scan",directory),call("VideoLibrary","Scan","nfs://host/media/4k/")])
+
+    def test_movie_import_already_indexed_skips_scan(self):
+        from app import scan_and_verify
+        from unittest.mock import Mock
+        directory="nfs://host/media/4k/Movie/"
+        file=directory+"new.mkv"
+        k=Mock()
+        k.records.return_value=[{"file":file}]
+        scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory},[file])
+        k.operate.assert_not_called()
+
+    def test_movie_import_missing_vfs_file_fails_without_root_scan(self):
+        from app import scan_and_verify
+        from unittest.mock import Mock
+        directory="nfs://host/media/4k/Movie/"
+        k=Mock()
+        k.records.return_value=[]
+        k.rpc.return_value={"files":[]}
+        with self.assertRaisesRegex(RuntimeError,"not visible through Kodi VFS"):
+            scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory},[directory+"new.mkv"])
+        k.operate.assert_called_once_with("VideoLibrary","Scan",directory)
+
+    def test_upgrade_failure_never_cleans(self):
+        from app import process, DEFAULT
+        from unittest.mock import Mock, patch, call
+        import json
+        directory="nfs://host/media/4k/Movie/"
+        file=directory+"new.mkv"
+        k=Mock()
+        k.records.return_value=[]
+        k.rpc.return_value={"files":[{"file":file}]}
+        job={"id":-1,"source":"radarr4k","library":"VideoLibrary","kind":"refresh","directory":directory,"expected":json.dumps([file]),"snapshot":"[]"}
+        with patch("app.Kodi",return_value=k):
+            with self.assertRaisesRegex(RuntimeError,"Replacement not indexed"):
+                process(job,{**DEFAULT,"sources":{"radarr4k":self.source}})
+        self.assertEqual(k.operate.call_args_list,[call("VideoLibrary","Scan",directory),call("VideoLibrary","Scan","nfs://host/media/4k/")])
+
+    def test_movie_delete_only_cleans(self):
+        from app import process, DEFAULT
+        from unittest.mock import Mock, patch
+        directory="nfs://host/media/4k/Movie/"
+        k=Mock()
+        job={"id":-1,"source":"radarr4k","library":"VideoLibrary","kind":"clean","directory":directory,"expected":"[]","snapshot":"[]"}
+        with patch("app.Kodi",return_value=k):
+            process(job,{**DEFAULT,"sources":{"radarr4k":self.source}})
+        k.operate.assert_called_once_with("VideoLibrary","Clean",directory,"movies")
+
 if __name__=="__main__": unittest.main()

@@ -100,7 +100,7 @@ def normalize(payload, source):
         return []
     if event in ("grab", "health", "healthrestored", "applicationupdate", "movieadded", "seriesadded", "artistadded"):
         return []
-    if event not in ("download", "importcomplete", "albumdownload", "rename", "moviedelete", "seriesdelete",
+    if event not in ("download", "importcomplete", "albumdownload", "releaseimport", "rename", "moviedelete", "seriesdelete",
                      "artistdelete", "albumdelete", "moviefiledelete", "episodefiledelete", "trackfiledelete", "trackretag"):
         raise ValueError("Unsupported event: " + event)
     deleting = event.endswith("delete")
@@ -362,6 +362,49 @@ class Kodi:
             self.ws.close()
         self.session.close()
 
+def missing_paths(k, library, directory, expected):
+    found = {unquote(x.get("file", "")) for x in k.records(library, directory)}
+    return [p for p in expected if unquote(p) not in found]
+
+def movie_source_root(cfg, source, directory):
+    # Never fall back to a global scan or to an unrelated library.
+    roots = cfg["sources"].get(source, {}).get("mappings", {}).values()
+    path = unquote(directory).rstrip("/")
+    matches = [root for root in roots
+               if path.startswith(unquote(root).rstrip("/") + "/")]
+    return max(matches, key=lambda root: len(unquote(root)), default="").rstrip("/") + "/" if matches else None
+
+def scan_and_verify(k, cfg, job, expected):
+    directory, library, kind = job["directory"], job["library"], job["kind"]
+    family = cfg["sources"].get(job["source"], {}).get("type")
+    # A previous source scan may already have imported other queued movies.
+    # Always verify the exact expected paths; do not treat an ACK as indexing.
+    if family == "radarr" and kind == "scan" and expected:
+        if not missing_paths(k, library, directory, expected):
+            log.info("Movie import already indexed: %s", directory)
+            return
+    k.operate(library, "Scan", directory)
+    if not expected:
+        return
+    missing = missing_paths(k, library, directory, expected)
+    if missing and family == "radarr" and library == "VideoLibrary":
+        root = movie_source_root(cfg, job["source"], directory)
+        if root:
+            # Kodi can finish a narrowly targeted movie-folder scan without
+            # discovering anything. Check the actual media through Kodi VFS
+            # before falling back to the mapped movie source.
+            listing = k.rpc("Files.GetDirectory", {"directory": directory, "media": "files"})
+            files = {unquote(x.get("file", "")) for x in listing.get("files", [])}
+            inaccessible = [p for p in missing if unquote(p) not in files]
+            if inaccessible:
+                raise RuntimeError("Movie files not visible through Kodi VFS: " + str(inaccessible))
+            log.warning("Movie folder scan did not index expected files; scanning mapped source %s", root)
+            k.operate(library, "Scan", root)
+            missing = missing_paths(k, library, directory, expected)
+    if missing:
+        label = "New import" if kind == "scan" else "Replacement"
+        raise RuntimeError(label + " not indexed: " + str(missing))
+
 def process(job, cfg):
     k = Kodi(cfg)
     try:
@@ -375,12 +418,7 @@ def process(job, cfg):
                 c.execute("UPDATE jobs SET snapshot=? WHERE id=?", (json.dumps(old),job["id"]))
         # Scan first so valid replacement is discovered before removing obsolete records.
         if kind in ("scan","refresh"):
-            k.operate(library,"Scan",directory)
-            if expected:
-                found = {unquote(x.get("file","")) for x in k.records(library,directory)}
-                missing = [p for p in expected if unquote(p) not in found]
-                if missing:
-                    raise RuntimeError("Replacement not indexed: " + str(missing))
+            scan_and_verify(k, cfg, job, expected)
         if kind in ("clean","refresh"):
             family = cfg["sources"].get(job["source"],{}).get("type")
             content = {"radarr":"movies","sonarr":"tvshows"}.get(family)
