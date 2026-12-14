@@ -367,4 +367,70 @@ class Tests(unittest.TestCase):
                 c.execute("DELETE FROM jobs WHERE source='retention-retry-test'")
             client.put("/api/settings",json=previous,auth=auth,headers=headers)
 
+    def test_arr_webhook_management_identity(self):
+        from app import DEFAULT, webhook_payload
+        from unittest.mock import patch
+        import copy
+        for family in ("radarr","sonarr","lidarr"):
+            for action, exists in (("webhook-test",True),("webhook-test",False),("configure",True),("configure",False)):
+                with self.subTest(family=family,action=action,exists=exists):
+                    source={**self.source,"type":family,"arr_url":"http://arr","arr_api_key":"secret","webhook_base":"http://kodi-arr:18790"}
+                    url=source["webhook_base"]+"/webhook/"+family
+                    trigger="onReleaseImport" if family=="lidarr" else "onDownload"
+                    schema={"implementation":"Webhook",trigger:False,"fields":[{"name":"url"},{"name":"username"},{"name":"password"},{"name":"method","selectOptions":[{"name":"POST","value":1}]}]}
+                    stored=webhook_payload(schema,family,url)
+                    stored["id"]=17
+                    stored["fields"][2]["value"]="stored-placeholder"
+                    original=copy.deepcopy(stored)
+                    calls=[]
+                    def request(s,method,path,payload=None):
+                        calls.append((method,path,copy.deepcopy(payload)))
+                        if path=="/system/status": return {"appName":family}
+                        if method=="GET" and path=="/notification": return [stored] if exists else []
+                        if path=="/notification/schema": return [schema]
+                        if path=="/notification/test":
+                            if exists and payload.get("id")!=17:
+                                raise RuntimeError("Name: Should be unique")
+                            if not exists: self.assertNotIn("id",payload)
+                            if action=="webhook-test" and exists: self.assertEqual(payload,original)
+                            return None
+                        if method=="PUT" and path=="/notification/17":
+                            self.assertEqual(payload["id"],17)
+                            stored.update(payload)
+                            return None
+                        if method=="POST" and path=="/notification":
+                            self.assertNotIn("id",payload)
+                            stored.update(payload)
+                            return {"id":17}
+                        if method=="GET" and path=="/notification/17": return copy.deepcopy(stored)
+                        self.fail("Unexpected API call "+method+" "+path)
+                    with patch("app.config",return_value={**DEFAULT,"sources":{family:source}}),patch("app.arr_request",side_effect=request):
+                        response=app.test_client().post("/api/arr/"+family+"/"+action,json={},auth=("admin","admin"),headers={"X-Kodi-Arr":"1"})
+                    self.assertEqual(response.status_code,200,response.json)
+                    if action=="webhook-test":
+                        self.assertTrue(response.json["tested"])
+                        self.assertEqual(stored,original)
+                        self.assertFalse(any(method=="PUT" or (method=="POST" and path!="/notification/test") for method,path,_ in calls))
+                        if exists: self.assertNotIn("/notification/schema",[path for _,path,_ in calls])
+                    else:
+                        self.assertTrue(response.json["verified"])
+                        self.assertEqual(response.json["updated"],exists)
+
+    def test_arr_validation_error_and_success_codes(self):
+        from app import arr_request
+        from unittest.mock import Mock,patch
+        source={"type":"radarr","arr_url":"http://arr","arr_api_key":"secret-api-key"}
+        response=Mock(status_code=400)
+        response.json.return_value=[{"propertyName":"Name","errorMessage":"Should be unique","attemptedValue":"secret-api-key"},{"propertyName":"Password","errorMessage":"secret-password","attemptedValue":"secret-password"}]
+        with patch("app.requests.request",return_value=response):
+            with self.assertRaises(RuntimeError) as ctx:
+                arr_request(source,"POST","/notification/test",{})
+            self.assertIn("HTTP 400: Name: Should be unique",str(ctx.exception))
+            self.assertNotIn("secret-",str(ctx.exception))
+        for status,content,expected in ((200,b"{}",{}),(204,b"",None)):
+            response=Mock(status_code=status,content=content)
+            response.json.return_value={}
+            with patch("app.requests.request",return_value=response):
+                self.assertEqual(arr_request(source,"POST","/notification/test",{}),expected)
+
 if __name__=="__main__": unittest.main()

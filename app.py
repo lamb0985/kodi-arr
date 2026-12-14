@@ -682,6 +682,35 @@ def checked_url(value):
     _=u.port
     return value.rstrip("/")
 
+def arr_validation_details(response):
+    # Never echo arbitrary upstream strings, attempted values, URLs, headers
+    # or credentials. Recognize known validation messages and field names.
+    try:
+        body=response.json()
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(body,list):
+        return ""
+    known={"should be unique":"Should be unique",
+           "must not be empty":"Must not be empty",
+           "must not be null":"Must not be null",
+           "unable to send test message":"Unable to send test message",
+           "invalid url":"Invalid URL"}
+    result=[]
+    for item in body[:10]:
+        if not isinstance(item,dict):
+            continue
+        field=item.get("propertyName")
+        if not isinstance(field,str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.\[\]]{0,79}",field):
+            field="Notification"
+        # Do not echo arbitrary field names supplied by the upstream server.
+        if field.lower() not in ("name","url","username","password","method","fields","implementation","configcontract","enable"):
+            field="Notification"
+        msg=item.get("errorMessage")
+        msg=known.get(msg.lower().strip().rstrip(".") if isinstance(msg,str) else "", "Validation failed")
+        result.append(field+": "+msg)
+    return "; ".join(dict.fromkeys(result))
+
 def arr_request(source, method, path, payload=None):
     base=checked_url(source.get("arr_url",""))
     key=source.get("arr_api_key","")
@@ -690,7 +719,8 @@ def arr_request(source, method, path, payload=None):
     version="v1" if source["type"]=="lidarr" else "v3"
     response=requests.request(method,base+"/api/"+version+path,headers={"X-Api-Key":key},json=payload,timeout=20,allow_redirects=False)
     if not 200 <= response.status_code < 300:
-        raise RuntimeError("Arr API "+method+" "+path+" returned HTTP "+str(response.status_code))
+        detail=arr_validation_details(response)
+        raise RuntimeError("Arr API "+method+" "+path+" returned HTTP "+str(response.status_code)+(": "+detail if detail else ""))
     return response.json() if response.content else None
 
 TRIGGERS={"onDownload","onReleaseImport","onUpgrade","onRename","onMovieDelete","onMovieFileDelete","onMovieFileDeleteForUpgrade",
@@ -779,17 +809,27 @@ def arr_manage(source,action):
             return jsonify(removed=True)
         if action not in ("configure","webhook-test"):
             return jsonify(error="Unknown action"),404
+        if action=="webhook-test" and existing:
+            saved_id=int(existing["id"])
+            saved=arr_request(s,"GET","/notification/"+str(saved_id))
+            if not isinstance(saved,dict) or saved.get("id")!=saved_id:
+                raise RuntimeError("Existing webhook ID could not be verified")
+            arr_request(s,"POST","/notification/test",saved)
+            log.info("Arr saved webhook test passed: source=%s id=%s",source,saved_id)
+            return jsonify(tested=True,existing=True,id=saved_id)
         schemas=arr_request(s,"GET","/notification/schema")
         schema=next((x for x in schemas if str(x.get("implementation","")).lower()=="webhook"),None)
         if not schema:
             raise ValueError("No Webhook implementation returned by Arr")
         full=(request.get_json(silent=True) or {}).get("full",True) is True
         payload=webhook_payload(schema,source,url,full)
+        if existing:
+            payload["id"]=int(existing["id"])
         arr_request(s,"POST","/notification/test",payload)
         if action=="webhook-test":
-            return jsonify(tested=True)
+            log.info("Arr unsaved webhook test passed: source=%s",source)
+            return jsonify(tested=True,existing=False)
         if existing:
-            payload["id"]=existing["id"]
             arr_request(s,"PUT","/notification/"+str(int(existing["id"])),payload)
             saved_id=existing["id"]
         else:
@@ -813,8 +853,9 @@ def arr_manage(source,action):
         log.info("Arr webhook configured: source=%s full=%s",source,full)
         return jsonify(configured=True,verified=True,updated=bool(existing),triggers=[k for k,v in expected.items() if v])
     except (ValueError,RuntimeError,KeyError,TypeError,requests.RequestException) as e:
-        log.warning("Arr management failed: source=%s action=%s type=%s",source,action,type(e).__name__)
-        return jsonify(error=str(e) if isinstance(e,(ValueError,RuntimeError)) else "Arr request failed; check URL, key and connectivity"),400
+        detail=str(e) if isinstance(e,(ValueError,RuntimeError)) else "Arr request failed; check URL, key and connectivity"
+        log.warning("Arr management failed: source=%s action=%s type=%s detail=%s",source,action,type(e).__name__,detail)
+        return jsonify(error=detail),400
 
 @app.post("/api/notices/dismiss")
 def dismiss_notice():
