@@ -46,7 +46,7 @@ def init():
           due REAL NOT NULL, created REAL NOT NULL, detail TEXT NOT NULL DEFAULT '',
           snapshot TEXT NOT NULL DEFAULT '[]')""")
         columns={r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
-        for name, definition in (("started","REAL"),("finished","REAL"),("duration","REAL"),("dismissed","REAL")):
+        for name, definition in (("started","REAL"),("finished","REAL"),("duration","REAL"),("dismissed","REAL"),("stop_requested","INTEGER NOT NULL DEFAULT 0"),("scan_done","INTEGER NOT NULL DEFAULT 0")):
             if name not in columns:
                 c.execute("ALTER TABLE jobs ADD COLUMN "+name+" "+definition)
         c.execute("CREATE INDEX IF NOT EXISTS jobs_state_id ON jobs(state,id)")
@@ -153,7 +153,7 @@ def enqueue(source, library, kind, directory, expected, delay):
             kinds = {kind, existing["kind"]}
             merged = next(iter(kinds)) if len(kinds) == 1 else "refresh"
             files = sorted(set(json.loads(existing["expected"]) + expected))
-            c.execute("UPDATE jobs SET kind=?,expected=?,due=? WHERE id=?",
+            c.execute("UPDATE jobs SET kind=?,expected=?,due=?,scan_done=0 WHERE id=?",
                       (merged, json.dumps(files), now + delay, existing["id"]))
             return existing["id"]
         return c.execute("INSERT INTO jobs(source,library,kind,directory,expected,due,created) VALUES(?,?,?,?,?,?,?)",
@@ -190,6 +190,18 @@ def webhook(source):
             c.execute("DELETE FROM notices WHERE source=? AND media=?",(source,key))
     log.info("Webhook %s %s queued=%s", source, data.get("eventType"), ids)
     return jsonify(accepted=True, jobs=ids), 202 if ids else 200
+
+class MissingCompletion(TimeoutError):
+    pass
+
+class JobCancelled(RuntimeError):
+    pass
+
+def check_stop(job_id):
+    with db() as c:
+        row=c.execute("SELECT stop_requested FROM jobs WHERE id=?",(job_id,)).fetchone()
+    if row and row["stop_requested"]:
+        raise JobCancelled("Stopped at a safe operation boundary")
 
 class Kodi:
     def __init__(self, cfg):
@@ -304,7 +316,7 @@ class Kodi:
         log.info("Kodi %s.%s %s", library, action, directory)
         if self.rpc(library + "." + action, params) != "OK":
             raise RuntimeError("Kodi did not acknowledge operation")
-        started, deadline = False, time.monotonic() + self.cfg["timeout"]
+        started, finished, deadline = False, False, time.monotonic() + self.cfg["timeout"]
         while time.monotonic() < deadline:
             try:
                 message = json.loads(self.ws.recv())
@@ -313,10 +325,12 @@ class Kodi:
             method = message.get("method")
             if method == library + ".On" + action + "Started":
                 started = True
-            if started and method == library + ".On" + action + "Finished":
-                log.info("Kodi %s completed", method)
-                return
-        raise TimeoutError("Missing Kodi start/finish notifications; completion not assumed")
+            if method == library + ".On" + action + "Finished":
+                finished = True
+                if started:
+                    log.info("Kodi %s completed", method)
+                    return
+        raise MissingCompletion(f"Missing Kodi {library}.{action} notifications (start={started}, finish={finished}); completion not assumed")
 
     def records(self, library, directory):
         methods = [("GetMovies","movies","movieid"), ("GetEpisodes","episodes","episodeid")] if library == "VideoLibrary" else [("GetSongs","songs","songid")]
@@ -420,6 +434,8 @@ def scan_and_verify(k, cfg, job, expected):
     missing = missing_paths(k, library, directory, expected)
     if missing and targeted:
         log.warning("Targeted scan incomplete; refreshing cache and retrying same directory: %s", directory)
+        if "id" in dict(job):
+            check_stop(job["id"])
         k.wait_idle()
         refresh_scan_directory(k, directory, expected)
         k.operate(library, "Scan", directory)
@@ -428,6 +444,35 @@ def scan_and_verify(k, cfg, job, expected):
         label = "New import" if kind == "scan" else "Replacement"
         raise RuntimeError(label + " not indexed: " + str(missing))
     log.info("Expected media paths indexed: %s", directory)
+
+def indexed_paths_verified(k, library, directory, expected):
+    """Positive proof only: all expected and indexed files are visible in Kodi VFS.
+    Never treat an unavailable directory, unsupported path or incomplete listing as success.
+    """
+    if not directory or not expected:
+        return False
+    try:
+        records = k.records(library, directory)
+        files = {unquote(r["file"]) for r in records}
+        if not set(map(unquote,expected)).issubset(files):
+            return False
+        groups = {}
+        for path in [r["file"] for r in records] + list(expected):
+            if not unquote(path).startswith(unquote(directory)) or urlsplit(path).scheme not in {"","nfs","smb","file"}:
+                return False
+            groups.setdefault(path.rsplit("/",1)[0]+"/",set()).add(unquote(path))
+        for folder, paths in groups.items():
+            listing = k.rpc("Files.GetDirectory",{"directory":folder,"media":"files"})
+            entries = listing.get("files")
+            if not isinstance(entries,list):
+                return False
+            visible = {unquote(x["file"]) for x in entries if x.get("filetype")=="file"}
+            if not paths.issubset(visible):
+                return False
+        return True
+    except Exception:
+        log.info("Could not positively verify indexed media paths for %s",directory)
+        return False
 
 def process(job, cfg):
     k = Kodi(cfg)
@@ -441,10 +486,27 @@ def process(job, cfg):
             with db() as c:
                 c.execute("UPDATE jobs SET snapshot=? WHERE id=?", (json.dumps(old),job["id"]))
         # Scan first so valid replacement is discovered before removing obsolete records.
+        check_stop(job["id"])
+        family = cfg["sources"].get(job["source"],{}).get("type")
+        targeted_refresh = kind == "refresh" and family in ("radarr","sonarr","lidarr") and bool(directory and expected)
+        if targeted_refresh:
+            target = unquote(directory).rstrip("/")
+            roots = [unquote(root).rstrip("/") for root in cfg["sources"][job["source"]].get("mappings",{}).values()]
+            if not any(target.startswith(root+"/") for root in roots):
+                raise RuntimeError("Refusing non-targeted Arr refresh: "+directory)
+        detail = "Kodi completion notifications received; expected paths checked where supplied"
         if kind in ("scan","refresh"):
-            scan_and_verify(k, cfg, job, expected)
+            # Reuse only a persisted, successful scan of this same unchanged payload.
+            if targeted_refresh and dict(job).get("scan_done") and not missing_paths(k,library,directory,expected):
+                k.wait_idle()
+                refresh_scan_directory(k,directory,expected)
+                log.info("Resuming job %s after verified scan",job["id"])
+            else:
+                scan_and_verify(k, cfg, job, expected)
+                with db() as c:
+                    c.execute("UPDATE jobs SET scan_done=1 WHERE id=?",(job["id"],))
         if kind in ("clean","refresh"):
-            family = cfg["sources"].get(job["source"],{}).get("type")
+            check_stop(job["id"])
             content = {"radarr":"movies","sonarr":"tvshows"}.get(family)
             if library == "VideoLibrary" and directory and not content:
                 families = {s["type"] for s in cfg["sources"].values() if s["type"] != "lidarr"
@@ -453,14 +515,35 @@ def process(job, cfg):
                 if len(families) != 1:
                     raise RuntimeError("Cannot determine video content type for targeted clean")
                 content = {"radarr":"movies","sonarr":"tvshows"}[families.pop()]
-            k.operate(library,"Clean",directory,content)
+            # A targeted refresh needs no cleanup when every indexed file is
+            # still present and all replacements are confirmed. Never skip an
+            # explicit clean or an unverified/manual refresh.
+            if targeted_refresh and indexed_paths_verified(k,library,directory,expected):
+                log.info("Job %s clean unnecessary: all indexed and replacement paths verified",job["id"])
+                detail = "Scan confirmed; clean unnecessary: indexed paths verified"
+            else:
+                check_stop(job["id"])
+                try:
+                    k.operate(library,"Clean",directory,content)
+                except MissingCompletion:
+                    # A targeted video refresh can verify the desired result
+                    # even if Kodi does not send both events. Global audio or
+                    # manual clean completion cannot be inferred from a folder.
+                    if not targeted_refresh or library != "VideoLibrary":
+                        raise
+                    k.wait_idle()
+                    k.verify_clean_sources(library)
+                    if not indexed_paths_verified(k,library,directory,expected):
+                        raise
+                    log.warning("Job %s clean notifications incomplete; targeted library result verified",job["id"])
+                    detail = "Targeted library result verified; clean notifications incomplete"
         if kind == "refresh":
             new = k.records(library,directory)
             k.restore(library,old,new)
             found = {unquote(x.get("file","")) for x in new}
             if any(unquote(p) not in found for p in expected):
                 raise RuntimeError("Replacement missing after clean")
-        return "Kodi completion notifications received; expected paths checked where supplied"
+        return detail
     finally:
         k.close()
 
@@ -470,7 +553,16 @@ def prune_history(c, days):
     # Legacy jobs have no completion timestamp; keep them for a full retention
     # period after the first migration rather than guessing when they finished.
     cutoff=time.time()-days*86400
-    return c.execute("DELETE FROM jobs WHERE (state='completed' AND finished IS NOT NULL AND finished<?) OR (state='failed' AND dismissed IS NOT NULL AND dismissed<?)",(cutoff,cutoff)).rowcount
+    return c.execute("DELETE FROM jobs WHERE (state IN ('completed','cancelled') AND finished IS NOT NULL AND finished<?) OR (state='failed' AND dismissed IS NOT NULL AND dismissed<?)",(cutoff,cutoff)).rowcount
+
+def record_failure(job, detail, duration):
+    now=time.time()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("""UPDATE jobs SET state=CASE WHEN stop_requested=1 THEN 'cancelled' ELSE ? END,
+                  due=?,detail=?,finished=?,duration=? WHERE id=?""",
+                  ("failed" if job["attempts"]>=4 else "queued",now+min(300,15*2**min(job["attempts"],8)),detail,now,duration,job["id"]))
+        return c.execute("SELECT state FROM jobs WHERE id=?",(job["id"],)).fetchone()["state"]
 
 def worker():
     # A process-level lock protects against multiple server processes sharing /config.
@@ -484,6 +576,7 @@ def worker():
     last_status = None
     heartbeat = 0
     with db() as c:
+        c.execute("UPDATE jobs SET state='cancelled',finished=?,detail='Stopped before restart; Kodi operation state unknown' WHERE state='running' AND stop_requested=1",(time.time(),))
         c.execute("UPDATE jobs SET state='queued',due=? WHERE state='running'", (time.time(),))
     while True:
         try:
@@ -520,10 +613,11 @@ def worker():
                 log.info("Job %s completed",row["id"])
             except Exception as e:
                 detail = str(e)
-                log.error("Job %s failed: %s",row["id"],detail)
-                with db() as c:
-                    c.execute("UPDATE jobs SET state=?,due=?,detail=?,finished=?,duration=? WHERE id=?",
-                              ("failed" if row["attempts"]>=4 else "queued",time.time()+min(300,15*2**row["attempts"]),detail,time.time(),time.monotonic()-attempt_started,row["id"]))
+                state=record_failure(row,detail,time.monotonic()-attempt_started)
+                if state=="cancelled":
+                    log.info("Job %s cancelled: %s",row["id"],detail)
+                else:
+                    log.error("Job %s %s: %s",row["id"],"failed" if state=="failed" else "awaiting retry",detail)
         except Exception:
             log.exception("Worker error")
             time.sleep(5)
@@ -532,16 +626,16 @@ def worker():
 def home():
     return render_template("index.html")
 
-JOB_COLUMNS="id,source,library,kind,directory,state,attempts,detail,created,started,finished,duration,dismissed,due"
+JOB_COLUMNS="id,source,library,kind,directory,state,attempts,detail,created,started,finished,duration,dismissed,due,stop_requested"
 ACTIVE="state IN ('queued','running') OR (state='failed' AND dismissed IS NULL)"
-HISTORY="state='completed' OR state='failed'"
+HISTORY="state IN ('completed','failed','cancelled')"
 
 @app.get("/api/status")
 @app.get("/api/queue")
 def status():
     with db() as c:
         rows=[dict(r) for r in c.execute("SELECT "+JOB_COLUMNS+" FROM jobs WHERE "+ACTIVE+" ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,id")]
-        counts={k:0 for k in ("queued","running","retrying","failed","completed","dismissed","history_failed")}
+        counts={k:0 for k in ("queued","running","retrying","failed","completed","dismissed","history_failed","cancelled")}
         for r in c.execute("SELECT state,attempts,dismissed,COUNT(*) AS n FROM jobs GROUP BY state,attempts,dismissed IS NULL"):
             state=r["state"]
             if state=="queued" and r["attempts"]:
@@ -566,6 +660,26 @@ def history():
         rows=[dict(r) for r in c.execute("SELECT "+JOB_COLUMNS+" FROM jobs WHERE "+HISTORY+" ORDER BY COALESCE(finished,created) DESC,id DESC LIMIT 100 OFFSET ?",((page-1)*100,))]
     return jsonify(jobs=rows,total=total,page=page,page_size=100)
 
+@app.post("/api/jobs/cancel/<int:job_id>")
+def cancel_job(job_id):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        cancelled=c.execute("UPDATE jobs SET state='cancelled',finished=?,detail='Cancelled before execution or retry' WHERE id=? AND state='queued'",(time.time(),job_id)).rowcount
+        stopping=c.execute("UPDATE jobs SET stop_requested=1 WHERE id=? AND state='running' AND stop_requested=0",(job_id,)).rowcount
+    log.info("Cancel job %s: cancelled=%s stopping=%s",job_id,cancelled,stopping)
+    return jsonify(cancelled=cancelled,stopping=stopping)
+
+@app.post("/api/jobs/clear")
+def clear_queue():
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        now=time.time()
+        cancelled=c.execute("UPDATE jobs SET state='cancelled',finished=?,detail='Cancelled by Clear Queue' WHERE state='queued'",(now,)).rowcount
+        dismissed=c.execute("UPDATE jobs SET dismissed=? WHERE state='failed' AND dismissed IS NULL",(now,)).rowcount
+        stopping=c.execute("UPDATE jobs SET stop_requested=1 WHERE state='running' AND stop_requested=0").rowcount
+    log.info("Clear Queue: cancelled=%s dismissed=%s stopping=%s",cancelled,dismissed,stopping)
+    return jsonify(cancelled=cancelled,dismissed=dismissed,stopping=stopping)
+
 @app.post("/api/jobs/dismiss/<int:job_id>")
 def dismiss_job(job_id):
     with db() as c:
@@ -576,7 +690,7 @@ def dismiss_job(job_id):
 @app.post("/api/jobs/retry-all")
 def retry_all():
     with db() as c:
-        n=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL WHERE state='failed' AND dismissed IS NULL",(time.time(),)).rowcount
+        n=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL,stop_requested=0,scan_done=0 WHERE state='failed' AND dismissed IS NULL",(time.time(),)).rowcount
     log.info("Requeued %s unresolved failed jobs",n)
     return jsonify(requeued=n)
 
@@ -590,7 +704,7 @@ def dismiss_all():
 @app.post("/api/history/clear")
 def clear_history():
     with db() as c:
-        n=c.execute("DELETE FROM jobs WHERE state='completed' OR (state='failed' AND dismissed IS NOT NULL)").rowcount
+        n=c.execute("DELETE FROM jobs WHERE state IN ('completed','cancelled') OR (state='failed' AND dismissed IS NOT NULL)").rowcount
     log.info("Cleared %s history records",n)
     return jsonify(removed=n)
 
@@ -871,7 +985,7 @@ def logs():
 @app.post("/api/retry/<int:job_id>")
 def retry(job_id):
     with db() as c:
-        count=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL WHERE id=? AND state='failed'",(time.time(),job_id)).rowcount
+        count=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL,stop_requested=0,scan_done=0 WHERE id=? AND state='failed'",(time.time(),job_id)).rowcount
     return jsonify(requeued=bool(count))
 
 @app.post("/api/<media>/<action>")
