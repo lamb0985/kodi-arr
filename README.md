@@ -185,8 +185,7 @@ pending music scans take precedence, and subsequent jobs verify whether a
 previous cleanup already removed their obsolete records. Global cleanup is
 only performed when enabled and all relevant roots pass preflight. Album
 deletion is matched by MusicBrainz album ID, not artist name alone. Missing
-identity or path evidence requires review. Legacy deletion jobs without
-explicit evidence also require review.
+identity or path evidence requires review. Legacy music deletion jobs without saved album evidence can recover exactly one wholly missing MusicBrainz album in the original directory. Before native global audio cleaning, all unrelated indexed tracks must be positively visible; ambiguous or partial deletions require review. Other legacy deletions without explicit evidence require review. Legacy playback snapshots are augmented only from matching surviving Kodi records; original captured playback values are never overwritten.
 
 Playback restoration uses matching movie identifiers, Kodi show ID plus
 season/episode, or MusicBrainz track and album IDs. Populated replacement
@@ -311,6 +310,8 @@ The banner and application icon incorporate original upstream Kodi, Radarr, Sona
 The container defaults to `UMASK=002`, applied before creating configuration and log directories and inherited by the Kodi-arr process. New directories created with ordinary permissions are `775`; regular files created with ordinary permissions are `664`. Explicit security permissions (such as `600` for saved settings) remain unchanged. Override the mask through the `UMASK` environment variable (quote the octal value in Compose). Existing permissions, Docker-created mount roots and permissions imposed by the host filesystem are not changed by the umask.
 
 ## Changelog
+
+- Migrate old queue playback snapshots from matching Kodi records and recover unambiguous legacy Lidarr album deletions with a global music-scope safety check.
 
 - Enable automatic reconciliation without a preview setting; retain playback and path verification and add the image build commit to startup logs and the status API.
 

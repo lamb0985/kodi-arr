@@ -157,6 +157,98 @@ class QueueRecoveryTests(unittest.TestCase):
         restore.assert_called_once()
         k.operate.assert_not_called()
 
+    def test_legacy_sonarr_retry_migrates_snapshot_and_removes_exact_episode(self):
+        k=self.fake()
+        new={**k.records.return_value[0],"playcount":0,"lastplayed":"","resume":{"position":0,"total":0},"userrating":0}
+        old={**new,"episodeid":1,"file":self.directory+"old.mkv","playcount":2,"resume":{"position":30,"total":100}}
+        legacy={key:value for key,value in old.items() if key not in ("tvshowid","uniqueid","userrating")}
+        saved_new={**new,"playcount":2,"resume":old["resume"]}
+        job=self.row(self.create("running",2))
+        job.update(snapshot=json.dumps([legacy]),snapshot_saved=1,scan_done=1,phase="restore")
+        k.records.side_effect=[[old,new],[saved_new]]
+        k.rpc.return_value="OK"
+        def get(k,library,row):
+            if row["episodeid"]==1:
+                return old
+            return saved_new if any(call.args[0]=="VideoLibrary.SetEpisodeDetails" for call in k.rpc.call_args_list) else new
+        with patch("app.Kodi",return_value=k),patch("app.missing_paths",return_value=[]),patch("app.refresh_scan_directory"),patch("app.file_presence",side_effect=lambda k,p,r:p==self.file),patch("app.get_current",side_effect=get):
+            result=process(job,self.cfg("sonarr"))
+        self.assertIn("1 obsolete",result)
+        self.assertEqual(json.loads(self.row(job["id"])["snapshot"])[0],old)
+        self.assertEqual([c.args[0] for c in k.rpc.call_args_list],["VideoLibrary.SetEpisodeDetails","VideoLibrary.RemoveEpisode"])
+        k.operate.assert_not_called()
+
+    def test_legacy_snapshot_does_not_overwrite_historical_playback(self):
+        from app import migrate_snapshot, NeedsAttention
+        k=self.fake()
+        row={**k.records.return_value[0],"playcount":2,"userrating":0}
+        original={key:value for key,value in row.items() if key not in ("tvshowid","userrating")}
+        original["playcount"]=1
+        with patch("app.get_current",return_value=row):
+            with self.assertRaisesRegex(NeedsAttention,"playcount"):
+                migrate_snapshot(k,"VideoLibrary",[original],[row])
+        self.assertEqual(original["playcount"],1)
+        self.assertNotIn("tvshowid",original)
+
+    def test_legacy_lidarr_delete_recovers_only_absent_album_and_persists_scope(self):
+        from app import DeferredAudio
+        k=self.fake("lidarr")
+        old={**k.records.return_value[0],"file":self.directory+"Deleted/track.flac"}
+        other={**old,"songid":3,"musicbrainzalbumid":"other","file":self.directory+"Keep/track.flac"}
+        job=self.row(self.create("running"))
+        job.update(kind="clean",library="AudioLibrary",expected="[]",intent="{}",event_key="")
+        k.records.return_value=[old,other]
+        with patch("app.Kodi",return_value=k),patch("app.file_presence",side_effect=lambda k,p,r:p==other["file"]):
+            with self.assertRaises(DeferredAudio):
+                process(job,self.cfg("lidarr"))
+        intent=json.loads(self.row(job["id"])["intent"])
+        self.assertEqual(intent["old"],[old["file"]])
+        self.assertEqual(intent["album_mbid"],"a")
+        self.assertTrue(intent["legacy_recovered"])
+        k.operate.assert_not_called()
+
+    def test_legacy_lidarr_deferred_cleanup_completes_and_verifies(self):
+        k=self.fake("lidarr")
+        old={**k.records.return_value[0],"file":self.directory+"Deleted/track.flac"}
+        keep={**old,"songid":3,"musicbrainzalbumid":"other","file":self.directory+"Keep/track.flac"}
+        job=self.row(self.create("running"))
+        job.update(kind="clean",library="AudioLibrary",expected="[]",phase="audio_pending",
+                   snapshot_saved=1,snapshot=json.dumps([old,keep]),
+                   intent=json.dumps({"event":"legacy_album_delete","old":[old["file"]],"album_mbid":"a","legacy_recovered":True}))
+        k.records.side_effect=[[old,keep],[old,keep],[keep]]
+        k.rpc.return_value={"sources":[{"file":"nfs://host/media/"}]}
+        with patch("app.Kodi",return_value=k),patch("app.file_presence",side_effect=lambda k,p,r,cache=None:p==keep["file"]):
+            self.assertIn("1 obsolete",process(job,self.cfg("lidarr")))
+        self.assertEqual(k.operate.call_args.args,("AudioLibrary","Clean",""))
+
+    def test_legacy_lidarr_blocks_multiple_or_partial_missing_albums(self):
+        from app import recover_legacy_album, NeedsAttention
+        k=self.fake("lidarr")
+        old=k.records.return_value[0]
+        other={**old,"songid":3,"musicbrainzalbumid":"other","file":self.directory+"second.flac"}
+        job={"directory":self.directory}
+        with patch("app.file_presence",return_value=False):
+            with self.assertRaisesRegex(NeedsAttention,"exactly one"):
+                recover_legacy_album(k,job,[old,other],["nfs://host/media/"])
+        other["musicbrainzalbumid"]="a"
+        with patch("app.file_presence",side_effect=lambda k,p,r:p==other["file"]):
+            with self.assertRaisesRegex(NeedsAttention,"incomplete"):
+                recover_legacy_album(k,job,[old,other],["nfs://host/media/"])
+
+    def test_legacy_global_music_clean_checks_unrelated_tracks(self):
+        from app import verify_legacy_audio_clean_scope, NeedsAttention
+        k=self.fake("lidarr")
+        old=k.records.return_value[0]
+        other={**old,"songid":3,"file":"nfs://host/media/Another/track.flac"}
+        k.records.return_value=[old,other]
+        k.rpc.return_value={"sources":[{"file":"nfs://host/media/"}]}
+        with patch("app.file_presence",return_value=False):
+            with self.assertRaisesRegex(NeedsAttention,"unrelated missing track"):
+                verify_legacy_audio_clean_scope(k,self.cfg("lidarr"),[old])
+        with patch("app.file_presence",side_effect=lambda k,p,r,cache=None:p==other["file"]):
+            verify_legacy_audio_clean_scope(k,self.cfg("lidarr"),[old])
+        k.operate.assert_not_called()
+
     def test_stale_episode_without_matching_replacement_is_not_removed(self):
         from app import NeedsAttention
         k=self.fake()

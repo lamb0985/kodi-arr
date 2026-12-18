@@ -606,7 +606,7 @@ def indexed_paths_verified(k, library, directory, expected):
         return False
 
 def phase(job_id, name, detail, **values):
-    allowed={"snapshot","snapshot_saved","scan_done","due"}
+    allowed={"snapshot","snapshot_saved","scan_done","due","intent"}
     if set(values)-allowed:
         raise ValueError("Unknown checkpoint")
     fields={"phase":name,"detail":detail,**values}
@@ -618,6 +618,13 @@ def native_submit(job_id,detail):
     check_stop(job_id)
     phase(job_id,"native_clean",detail)
 
+def single_musicbrainz_id(value):
+    # Some Kodi versions expose singleton IDs as arrays. Never guess among
+    # several IDs or turn a missing ID into a deletion authorization.
+    if isinstance(value,list) and len(value)==1:
+        value=value[0]
+    return value.strip().lower() if isinstance(value,str) and value.strip() else ""
+
 def media_identity(row):
     kind=row.get("id_key")
     ids=row.get("uniqueid") or {}
@@ -625,11 +632,11 @@ def media_identity(row):
         return ("movie",ids.get("tmdb") or ids.get("imdb")) if ids.get("tmdb") or ids.get("imdb") else None
     if kind=="episodeid" and row.get("tvshowid") is not None and row.get("season") is not None and row.get("episode") is not None:
         return ("episode",row["tvshowid"],row["season"],row["episode"])
-    if kind=="songid" and row.get("musicbrainztrackid") and row.get("musicbrainzalbumid"):
-        return ("song",row["musicbrainztrackid"],row["musicbrainzalbumid"],row.get("disc"),row.get("track"))
+    if kind=="songid" and single_musicbrainz_id(row.get("musicbrainztrackid")) and single_musicbrainz_id(row.get("musicbrainzalbumid")):
+        return ("song",single_musicbrainz_id(row["musicbrainztrackid"]),single_musicbrainz_id(row["musicbrainzalbumid"]),row.get("disc"),row.get("track"))
     return None
 
-def file_presence(k,path,roots):
+def file_presence(k,path,roots,cache=None):
     """Return present/absent using positive parent listings, never network errors.
     Require a readable, nonempty configured root; descend only the target path.
     """
@@ -642,7 +649,12 @@ def file_presence(k,path,roots):
     parts=path_key(path)[len(path_key(root))+1:].split("/")
     current=root
     for i,part in enumerate(parts):
-        result=k.rpc("Files.GetDirectory",{"directory":current,"media":"files"})
+        if cache is not None and current in cache:
+            result=cache[current]
+        else:
+            result=k.rpc("Files.GetDirectory",{"directory":current,"media":"files"})
+            if cache is not None:
+                cache[current]=result
         entries=result.get("files")
         if not isinstance(entries,list) or not entries:
             raise RuntimeError("Cannot prove path absence: directory unavailable or empty: "+current)
@@ -680,6 +692,86 @@ def get_current(k,library,row):
     if not isinstance(value,dict) or value.get(kind)!=row[kind] or path_key(value.get("file",""))!=path_key(row["file"]):
         raise NeedsAttention("Kodi record changed before reconciliation")
     return {**value,"id_key":kind}
+
+def migrate_snapshot(k,library,old,candidates):
+    """Hydrate old-schema snapshots from the exact surviving Kodi record.
+    Never replace a previously captured value, including playback state.
+    """
+    migrated=[dict(r) for r in old]
+    changed=False
+    fields_by_kind={
+        "episodeid":("tvshowid","uniqueid","userrating"),
+        "movieid":("userrating",),
+        "songid":("musicbrainztrackid","musicbrainzalbumid","disc","track","userrating")}
+    for row in candidates:
+        kind=row["id_key"]
+        prior=next((r for r in migrated if r.get("id_key")==kind and r.get(kind)==row[kind]),None)
+        if prior is None or path_key(prior.get("file",""))!=path_key(row["file"]):
+            continue
+        missing=[f for f in fields_by_kind[kind] if f not in prior]
+        if not missing:
+            continue
+        current=get_current(k,library,row)
+        if media_identity(current)!=media_identity(row):
+            raise NeedsAttention("Legacy snapshot identity changed")
+        identity_fields={"episodeid":("season","episode","tvshowid","uniqueid"),"movieid":("uniqueid",),"songid":("musicbrainztrackid","musicbrainzalbumid","disc","track")}[kind]
+        for field in identity_fields+("playcount","lastplayed","resume","userrating"):
+            if field in prior and prior[field]!=current.get(field):
+                raise NeedsAttention("Legacy snapshot differs from current Kodi record: "+field)
+        for field in missing:
+            if field in current:
+                prior[field]=current[field]
+                changed=True
+    return migrated,changed
+
+def recover_legacy_album(k,job,rows,roots):
+    """Old queues retained only a deletion directory, never the album ID.
+    Recover only one wholly missing, identifiable album inside that directory.
+    """
+    absent=[]
+    for row in rows:
+        if row.get("id_key")!="songid" or not within(row["file"],job["directory"]):
+            raise NeedsAttention("Legacy music deletion has ambiguous scope")
+        if not file_presence(k,row["file"],roots):
+            absent.append(row)
+    if not absent:
+        return {"event":"legacy_album_delete","old":[],"legacy_recovered":True}
+    albums={single_musicbrainz_id(r.get("musicbrainzalbumid")) for r in absent}
+    if len(albums)!=1 or not next(iter(albums),""):
+        raise NeedsAttention("Legacy music deletion cannot identify exactly one missing album")
+    album=next(iter(albums))
+    absent_ids={r["songid"] for r in absent}
+    if any(single_musicbrainz_id(r.get("musicbrainzalbumid"))==album and r["songid"] not in absent_ids for r in rows):
+        raise NeedsAttention("Legacy music deletion is incomplete; other tracks from the album remain")
+    if any(file_presence(k,r["file"],roots) for r in absent):
+        raise NeedsAttention("Legacy music deletion paths reappeared")
+    return {"event":"legacy_album_delete","old":sorted({r["file"] for r in absent}),"album_mbid":album,"legacy_recovered":True}
+
+def verify_legacy_audio_clean_scope(k,cfg,candidates):
+    """Native music Clean is global. Block legacy recovery if it would also
+    encounter a different missing indexed music file or unavailable path.
+    """
+    roots={p for s in cfg["sources"].values() if s["type"]=="lidarr" for p in s["mappings"].values()}
+    sources=k.rpc("Files.GetSources",{"media":"music"}).get("sources")
+    if not isinstance(sources,list) or not sources:
+        raise NeedsAttention("Cannot enumerate Kodi music sources for legacy deletion")
+    for source in sources:
+        p=source.get("file","")
+        if urlsplit(p).scheme not in ("addons","plugin","musicdb","videodb"):
+            roots.add(p)
+    allowed={(r["songid"],path_key(r["file"])) for r in candidates}
+    rows=k.records("AudioLibrary","")
+    cache={}
+    for row in rows:
+        key=(row["songid"],path_key(row["file"]))
+        if key in allowed:
+            if file_presence(k,row["file"],roots):
+                raise NeedsAttention("Legacy album file reappeared before cleaning")
+        elif not file_presence(k,row["file"],roots,cache):
+            raise NeedsAttention("Legacy music clean would affect an unrelated missing track: "+row["file"])
+    if not allowed.issubset({(r["songid"],path_key(r["file"])) for r in rows}):
+        raise NeedsAttention("Legacy album records changed before cleaning")
+    log.info("Legacy music clean verified %s unrelated indexed tracks",len(rows)-len(allowed))
 
 def restore_verified(k,library,old,new,expected):
     """Transfer only one-to-one identities, never overwrite populated state."""
@@ -755,7 +847,7 @@ def planned_removals(k,library,job,intent,old,new,expected,roots):
             continue
         exact=path in old_keys
         whole=intent.get("whole") and within(row["file"],job["directory"])
-        album=intent.get("album_delete") and intent.get("album_mbid") and row.get("musicbrainzalbumid")==intent["album_mbid"] and within(row["file"],job["directory"])
+        album=intent.get("album_delete") and intent.get("album_mbid") and single_musicbrainz_id(row.get("musicbrainzalbumid"))==single_musicbrainz_id(intent["album_mbid"]) and bool(single_musicbrainz_id(intent["album_mbid"])) and within(row["file"],job["directory"])
         # Legacy upgrades have no old paths. Only consider an indexed record
         # matching an unambiguous replacement identity in the same folder.
         inferred=job["kind"]=="refresh" and not old_keys and within(row["file"],job["directory"]) and media_identity(row) is not None and sum(media_identity(x)==media_identity(row) for x in expected_records)==1
@@ -770,7 +862,7 @@ def planned_removals(k,library,job,intent,old,new,expected,roots):
         if file_presence(k,row["file"],roots):
             raise RuntimeError("Media visibility changed during verification")
         candidates.append(row)
-    if job["kind"]=="clean" and not (old_keys or intent.get("whole") or (intent.get("album_delete") and intent.get("album_mbid"))):
+    if job["kind"]=="clean" and not (old_keys or intent.get("whole") or (intent.get("album_delete") and single_musicbrainz_id(intent.get("album_mbid"))) or intent.get("legacy_recovered")):
         raise NeedsAttention("Deletion event lacks exact file or verified entity scope")
     if job["kind"]=="refresh" and not expected:
         raise NeedsAttention("Refresh lacks replacement evidence")
@@ -835,7 +927,15 @@ def process(job,cfg):
         new=records_for(k,library,directory,old_paths)
         if any(path_key(p) not in {path_key(r["file"]) for r in new} for p in expected):
             raise RuntimeError("Expected files missing from Kodi library")
+        if kind=="clean" and family=="lidarr" and not intent and not job.get("event_key"):
+            intent=recover_legacy_album(k,job,new,roots)
+            phase(job["id"],"reconcile","Recovered legacy music deletion scope",intent=json.dumps(intent,sort_keys=True))
+            old_paths=intent["old"]
         candidates=planned_removals(k,library,job,intent,old,new,expected,roots)
+        if kind=="refresh":
+            old,changed=migrate_snapshot(k,library,old,candidates)
+            if changed:
+                phase(job["id"],"reconcile","Migrated legacy playback snapshot",snapshot=json.dumps(old),snapshot_saved=1)
         if kind=="refresh":
             phase(job["id"],"restore","Verifying playback preservation")
             restore_verified(k,library,old,new,expected)
@@ -855,6 +955,8 @@ def process(job,cfg):
                 raise DeferredAudio()
             phase(job["id"],"clean_preflight","Consolidated global music cleanup safety checks")
             check_stop(job["id"])
+            if intent.get("legacy_recovered"):
+                verify_legacy_audio_clean_scope(k,cfg,candidates)
             k.operate("AudioLibrary","Clean","",on_submit=lambda:native_submit(job["id"],"Global music cleanup issued"))
         elif candidates:
             # Omega's RemoveMovie cascades to alternate video assets, but its
