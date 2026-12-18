@@ -8,15 +8,15 @@ Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
 
 **Live validation:** a Radarr movie replacement and manual video cleaning completed successfully on Kodi Headless Omega, including user-confirmed playback-state preservation for that test. Sonarr, Lidarr, rename, deletion and other upgrade cases still require independent live validation. Test automated cleaning against a backup. This service never writes media files or directly modifies MariaDB.
 
-## Reconciliation candidate — validation release
+## Reconciliation release
 
-The `candidate` and immutable `reconcile-<commit-sha>` tags are validation images.
-The previous `latest` remains available. Back up the persistent /config volume
+The `latest` and `candidate` tags are published from main, with an immutable
+`reconcile-<commit-sha>` tag for rollback. Back up the persistent /config volume
 and Kodi database before testing. Use a separate test Kodi database or a copied
 /config directory when possible; do not run two workers against the same Kodi.
 For in-place testing, stop the previous container before changing its image.
 
-The candidate defaults to `RECONCILE_PREVIEW=True`. Webhook scans still run,
+The release defaults to `RECONCILE_PREVIEW=True`. Webhook scans still run,
 but automatic obsolete-record removal and playback-state transfers are not
 performed. A job requiring removal goes to Needs Attention with an exact
 candidate count; this is intentional, not a retry loop. Explicit manual global
@@ -200,8 +200,9 @@ Clear Queue and Clear History do not implicitly acknowledge this uncertainty.
 
 ## Limits
 
-Live integration validation on Kodi Headless Omega is required before
-promoting this candidate. Kodi JSON-RPC does not provide operation
+Live validation of Sonarr preview has confirmed the replacement and obsolete
+record identification. Actual removal, playback preservation, and the remaining
+Arr integration cases still require live validation. Kodi JSON-RPC does not provide operation
 correlation IDs or a reliable clean-idle boolean. Native cleanup may touch
 database paths beyond its initial target. Kodi source preflight cannot
 guarantee all nested paths remain available during a native clean. Kodi's
@@ -209,7 +210,7 @@ record APIs are paginated and restricted to the applicable media family
 where possible, but still enumerate that family when exact-path filters are
 not available. Multi-version movies, whole-series containers, missing
 MusicBrainz IDs, unsupported paths, and ambiguous moves may require human
-review. The candidate does not silently fall back to a broader operation.
+review. Kodi-arr does not silently fall back to a broader operation.
 
 ## API
 
@@ -312,7 +313,7 @@ The container defaults to `UMASK=002`, applied before creating configuration and
 
 ## Changelog
 
-- Reconciliation candidate: preserve explicit old-file evidence; source-isolated jobs, phase checkpoints, positive path verification, individual episode removal, conservative native movie/music fallback, playback readback, independent heartbeat, native-clean uncertainty barrier, preview mode and candidate image publishing.
+- Reconciliation release: preserve explicit old-file evidence; source-isolated jobs, phase checkpoints, positive path verification, individual episode removal, conservative native movie/music fallback, playback readback, independent heartbeat, native-clean uncertainty barrier, preview mode and latest/candidate image publishing.
 
 - Add Clear Queue, individual cancellation and stop-retry controls with persisted cancellation history; checkpoint verified upgrade scans, skip provably unnecessary cleaning, verify targeted video refresh results after missing clean notifications, and log specific missing notification phases.
 
