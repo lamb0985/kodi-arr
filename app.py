@@ -15,7 +15,13 @@ SETTINGS = ROOT / "config.json"
 AUTH = os.getenv("REQUIRE_AUTH", "True").lower() == "true"
 USER = os.getenv("AUTH_USER", "admin")
 PASSWORD = os.getenv("AUTH_PSWD", "admin")
-RECONCILE_PREVIEW = os.getenv("RECONCILE_PREVIEW", "True").lower() != "false"
+def build_revision():
+    try:
+        return Path(__file__).with_name("build-revision").read_text().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+BUILD_REVISION = build_revision()
 DEFAULT = {"kodi_url": "", "kodi_user": "", "kodi_password": "", "notification_url": "",
            "timeout": 600, "rpc_timeout": 60, "debounce": 10, "allow_global_clean": True, "history_retention_days": 30, "sources": {}}
 log = logging.getLogger("kodi-arr")
@@ -830,11 +836,7 @@ def process(job,cfg):
         if any(path_key(p) not in {path_key(r["file"]) for r in new} for p in expected):
             raise RuntimeError("Expected files missing from Kodi library")
         candidates=planned_removals(k,library,job,intent,old,new,expected,roots)
-        if RECONCILE_PREVIEW and candidates:
-            for r in candidates:
-                log.info("Job %s preview obsolete %s=%s path=%s",job["id"],r["id_key"],r[r["id_key"]],r["file"])
-            raise NeedsAttention("Preview: "+str(len(candidates))+" obsolete record(s) verified; no removal performed (see Logs for exact IDs and paths)")
-        if kind=="refresh" and not RECONCILE_PREVIEW:
+        if kind=="refresh":
             phase(job["id"],"restore","Verifying playback preservation")
             restore_verified(k,library,old,new,expected)
             verify_preservation_before_removal(k,library,candidates,old,new,expected)
@@ -859,6 +861,8 @@ def process(job,cfg):
             # JSON-RPC movie fields cannot enumerate all those assets. Do not
             # delete a movie ID on that version without an explicit manual clean.
             if any(r["id_key"]=="movieid" for r in candidates):
+                if family!="radarr":
+                    raise NeedsAttention("Native movie cleanup is restricted to Radarr sources")
                 if not cfg["allow_global_clean"]:
                     raise NeedsAttention("Movie cleanup requires native clean with broad safety checks because alternate movie assets cannot be enumerated")
                 # Keep Kodi's version-aware native cleanup with full preflight
@@ -886,6 +890,7 @@ def process(job,cfg):
                     get_current(k,library,replacement)
                 if any(not file_presence(k,p,roots) for p in expected):
                     raise NeedsAttention("Replacement file no longer visible")
+                log.info("Job %s removing obsolete episodeid=%s path=%s",job["id"],current["episodeid"],current["file"])
                 if k.rpc("VideoLibrary.RemoveEpisode",{"episodeid":current["episodeid"]})!="OK":
                     raise RuntimeError("Kodi did not acknowledge record removal")
         phase(job["id"],"verify","Verifying library result")
@@ -899,7 +904,7 @@ def process(job,cfg):
             # Removing episode records is not equivalent to removing a series
             # possibly linked to other Kodi locations.
             raise NeedsAttention("Series deletion: episode records reconciled; confirm series container manually")
-        return ("Preview: targeted paths verified; playback state unchanged" if RECONCILE_PREVIEW else "Targeted library result verified; "+str(len(candidates))+" obsolete record(s) removed")
+        return "Targeted library result verified; "+str(len(candidates))+" obsolete record(s) removed"
     finally:
         k.close()
 
@@ -1024,7 +1029,7 @@ def status():
         notices=[dict(r) for r in c.execute("SELECT * FROM notices ORDER BY created DESC LIMIT 200")]
         barrier=[dict(r) for r in c.execute("SELECT id,detail FROM jobs WHERE phase='native_clean' AND state IN ('failed','cancelled','queued')")]
     cfg=config()
-    return jsonify(jobs=rows,counts=counts,notices=notices,barrier=barrier,preview=RECONCILE_PREVIEW,configured=bool(cfg["kodi_url"] and cfg["notification_url"]),sources=list(cfg["sources"]))
+    return jsonify(jobs=rows,counts=counts,notices=notices,barrier=barrier,build_revision=BUILD_REVISION,configured=bool(cfg["kodi_url"] and cfg["notification_url"]),sources=list(cfg["sources"]))
 
 @app.get("/api/history")
 def history():
@@ -1392,7 +1397,7 @@ def manual(media,action):
 
 init()
 if __name__ == "__main__":
-    log.info("kodi-arr starting | config=%s | authentication=%s", ROOT, "enabled" if AUTH else "disabled")
+    log.info("kodi-arr starting | build=%s | config=%s | authentication=%s", BUILD_REVISION, ROOT, "enabled" if AUTH else "disabled")
     log.info("Persistent queue: %s | log file: %s", DB, ROOT / "logs" / "kodi-arr.log")
     log.info("WebUI and webhook API listening on port 18790")
     threading.Thread(target=worker,daemon=True).start()

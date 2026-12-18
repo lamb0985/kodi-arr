@@ -87,7 +87,7 @@ class QueueRecoveryTests(unittest.TestCase):
                 with patch("app.Kodi",return_value=k),patch("app.scan_and_verify") as scan:
                     detail=process(job,self.cfg(family))
                 scan.assert_called_once()
-                self.assertIn("Preview",detail)
+                self.assertIn("0 obsolete",detail)
                 k.operate.assert_not_called()
                 self.assertEqual(self.row(job["id"])["scan_done"],1)
 
@@ -100,7 +100,7 @@ class QueueRecoveryTests(unittest.TestCase):
         scan.assert_not_called()
         refresh.assert_called_once()
         k.operate.assert_not_called()
-        self.assertIn("Preview",detail)
+        self.assertIn("0 obsolete",detail)
 
     def test_new_event_does_not_replace_checkpointed_job(self):
         id=self.create("queued",2)
@@ -121,18 +121,25 @@ class QueueRecoveryTests(unittest.TestCase):
                 process(job,self.cfg("sonarr"))
         k.operate.assert_not_called()
 
-    def test_preview_blocks_removal_and_playback_writes(self):
+    def test_automatic_reconciliation_refuses_unpreserved_playback(self):
         from app import NeedsAttention
         k=self.fake()
+        new=k.records.return_value[0]
+        old={**new,"episodeid":1,"file":self.directory+"old.mkv","playcount":2}
         job=self.row(self.create("running"))
-        old={**k.records.return_value[0],"episodeid":1,"file":self.directory+"old.mkv"}
         job["intent"]=json.dumps({"old":[old["file"]]})
-        k.records.return_value.append(old)
-        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False):
-            with self.assertRaisesRegex(NeedsAttention,"Preview"):
+        k.records.side_effect=[[old],[old,new]]
+        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
+            with self.assertRaisesRegex(NeedsAttention,"play history"):
                 process(job,self.cfg("sonarr"))
         k.operate.assert_not_called()
         k.rpc.assert_not_called()
+
+    def test_status_reports_image_build_without_preview(self):
+        with patch("app.BUILD_REVISION","abc123"):
+            status=self.client.get("/api/status",auth=self.auth).json
+        self.assertEqual(status["build_revision"],"abc123")
+        self.assertNotIn("preview",status)
 
     def test_apply_removes_only_exact_episode_and_verifies(self):
         k=self.fake()
@@ -143,7 +150,7 @@ class QueueRecoveryTests(unittest.TestCase):
         job["intent"]=json.dumps({"old":[old["file"]]})
         k.records.side_effect=[[old,other],[old,new,other],[new,other]]
         k.rpc.return_value="OK"
-        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",side_effect=lambda k,p,r:p==self.file),patch("app.restore_verified") as restore,patch("app.get_current",side_effect=lambda k,l,r:r):
+        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",side_effect=lambda k,p,r:p==self.file),patch("app.restore_verified") as restore,patch("app.get_current",side_effect=lambda k,l,r:r):
             result=process(job,self.cfg("sonarr"))
         self.assertIn("1 obsolete",result)
         k.rpc.assert_called_once_with("VideoLibrary.RemoveEpisode",{"episodeid":1})
@@ -158,7 +165,7 @@ class QueueRecoveryTests(unittest.TestCase):
         job=self.row(self.create("running"))
         job["intent"]=json.dumps({"old":[old["file"]]})
         k.records.return_value=[new,old]
-        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False):
+        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False):
             with self.assertRaisesRegex(NeedsAttention,"match obsolete"):
                 process(job,self.cfg("sonarr"))
         k.rpc.assert_not_called()
@@ -193,7 +200,7 @@ class QueueRecoveryTests(unittest.TestCase):
             intent=event_intent(payload,source,job[2],job[1])
             self.assertEqual(intent["old"],["nfs://host/media/Title/old.mkv"])
 
-    def test_audio_cleanup_is_deferred_and_not_sent_in_preview(self):
+    def test_audio_cleanup_is_deferred_until_consolidation(self):
         from app import DeferredAudio
         k=self.fake("lidarr")
         new=k.records.return_value[0]
@@ -202,7 +209,7 @@ class QueueRecoveryTests(unittest.TestCase):
         job["library"]="AudioLibrary"
         job["intent"]=json.dumps({"old":[old["file"]]})
         k.records.return_value=[old,new]
-        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
+        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
             with self.assertRaises(DeferredAudio):
                 process(job,self.cfg("lidarr"))
         self.assertEqual(self.row(job["id"])["phase"],"audio_pending")
@@ -221,7 +228,7 @@ class QueueRecoveryTests(unittest.TestCase):
         job=self.row(self.create("running"))
         job["intent"]=json.dumps({"old":[old["file"]]})
         k.records.side_effect=[[old],[old,new],[new]]
-        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
+        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
             self.assertIn("1 obsolete",process(job,self.cfg("radarr")))
         self.assertEqual(k.operate.call_args.args,("VideoLibrary","Clean",self.directory,"movies"))
         self.assertIn("on_submit",k.operate.call_args.kwargs)

@@ -16,13 +16,12 @@ and Kodi database before testing. Use a separate test Kodi database or a copied
 /config directory when possible; do not run two workers against the same Kodi.
 For in-place testing, stop the previous container before changing its image.
 
-The release defaults to `RECONCILE_PREVIEW=True`. Webhook scans still run,
-but automatic obsolete-record removal and playback-state transfers are not
-performed. A job requiring removal goes to Needs Attention with an exact
-candidate count; this is intentional, not a retry loop. Explicit manual global
-maintenance remains a confirmed operation. After reviewing the preview against
-a backed-up Kodi test library, an operator may explicitly set
-`RECONCILE_PREVIEW=False` to exercise the removal and restoration paths.
+Reconciliation runs automatically with no additional environment variables.
+For upgrades, Kodi-arr verifies the replacement and preserves playback state
+before removing an obsolete record. Sonarr episode cleanup uses exact record
+removal rather than native Kodi cleaning. Ambiguous or unsafe operations go to
+Needs Attention. Explicit manual global maintenance remains a confirmed operation.
+Startup logs and the authenticated status endpoint report the image build commit.
 No direct database writes or physical file deletion are performed.
 
 ## Deployment
@@ -200,7 +199,7 @@ Clear Queue and Clear History do not implicitly acknowledge this uncertainty.
 
 ## Limits
 
-Live validation of Sonarr preview has confirmed the replacement and obsolete
+Live validation in the former preview release confirmed the replacement and obsolete
 record identification. Actual removal, playback preservation, and the remaining
 Arr integration cases still require live validation. Kodi JSON-RPC does not provide operation
 correlation IDs or a reliable clean-idle boolean. Native cleanup may touch
@@ -313,7 +312,9 @@ The container defaults to `UMASK=002`, applied before creating configuration and
 
 ## Changelog
 
-- Reconciliation release: preserve explicit old-file evidence; source-isolated jobs, phase checkpoints, positive path verification, individual episode removal, conservative native movie/music fallback, playback readback, independent heartbeat, native-clean uncertainty barrier, preview mode and latest/candidate image publishing.
+- Enable automatic reconciliation without a preview setting; retain playback and path verification and add the image build commit to startup logs and the status API.
+
+- Reconciliation release: preserve explicit old-file evidence; source-isolated jobs, phase checkpoints, positive path verification, individual episode removal, conservative native movie/music fallback, playback readback, independent heartbeat, native-clean uncertainty barrier, automatic reconciliation and latest/candidate image publishing.
 
 - Add Clear Queue, individual cancellation and stop-retry controls with persisted cancellation history; checkpoint verified upgrade scans, skip provably unnecessary cleaning, verify targeted video refresh results after missing clean notifications, and log specific missing notification phases.
 
