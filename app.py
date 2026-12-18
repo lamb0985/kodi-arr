@@ -1,4 +1,4 @@
-import os, json, time, sqlite3, threading, logging, hmac, posixpath, fcntl, sys, re
+import os, json, time, sqlite3, threading, logging, hmac, posixpath, fcntl, sys, re, hashlib
 from urllib.parse import urlsplit
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -15,8 +15,9 @@ SETTINGS = ROOT / "config.json"
 AUTH = os.getenv("REQUIRE_AUTH", "True").lower() == "true"
 USER = os.getenv("AUTH_USER", "admin")
 PASSWORD = os.getenv("AUTH_PSWD", "admin")
+RECONCILE_PREVIEW = os.getenv("RECONCILE_PREVIEW", "True").lower() != "false"
 DEFAULT = {"kodi_url": "", "kodi_user": "", "kodi_password": "", "notification_url": "",
-           "timeout": 600, "debounce": 10, "allow_global_clean": True, "history_retention_days": 30, "sources": {}}
+           "timeout": 600, "rpc_timeout": 60, "debounce": 10, "allow_global_clean": True, "history_retention_days": 30, "sources": {}}
 log = logging.getLogger("kodi-arr")
 log.setLevel(logging.INFO)
 handler = RotatingFileHandler(ROOT / "logs" / "kodi-arr.log", maxBytes=2000000, backupCount=3)
@@ -46,9 +47,10 @@ def init():
           due REAL NOT NULL, created REAL NOT NULL, detail TEXT NOT NULL DEFAULT '',
           snapshot TEXT NOT NULL DEFAULT '[]')""")
         columns={r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
-        for name, definition in (("started","REAL"),("finished","REAL"),("duration","REAL"),("dismissed","REAL"),("stop_requested","INTEGER NOT NULL DEFAULT 0"),("scan_done","INTEGER NOT NULL DEFAULT 0")):
+        for name, definition in (("started","REAL"),("finished","REAL"),("duration","REAL"),("dismissed","REAL"),("stop_requested","INTEGER NOT NULL DEFAULT 0"),("scan_done","INTEGER NOT NULL DEFAULT 0"),("phase","TEXT NOT NULL DEFAULT 'pending'"),("intent","TEXT NOT NULL DEFAULT '{}'"),("snapshot_saved","INTEGER NOT NULL DEFAULT 0"),("last_error","TEXT NOT NULL DEFAULT ''"),("event_key","TEXT NOT NULL DEFAULT ''")):
             if name not in columns:
                 c.execute("ALTER TABLE jobs ADD COLUMN "+name+" "+definition)
+        c.execute("UPDATE jobs SET snapshot_saved=1 WHERE snapshot!='[]' AND snapshot_saved=0")
         c.execute("CREATE INDEX IF NOT EXISTS jobs_state_id ON jobs(state,id)")
         c.execute("""CREATE TABLE IF NOT EXISTS notices (source TEXT NOT NULL, media TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(source,media,kind))""")
 
@@ -98,10 +100,10 @@ def normalize(payload, source):
     library = "AudioLibrary" if family == "lidarr" else "VideoLibrary"
     if event == "test":
         return []
-    if event in ("grab", "health", "healthrestored", "applicationupdate", "movieadded", "seriesadded", "artistadded"):
+    if event in ("grab", "health", "healthrestored", "applicationupdate", "movieadded", "movieadd", "seriesadded", "seriesadd", "artistadded", "artistadd", "downloadfailure", "importfailure"):
         return []
     if event not in ("download", "importcomplete", "albumdownload", "releaseimport", "rename", "moviedelete", "seriesdelete",
-                     "artistdelete", "albumdelete", "moviefiledelete", "episodefiledelete", "trackfiledelete", "trackretag"):
+                     "artistdelete", "albumdelete", "moviefiledelete", "episodefiledelete", "trackfiledelete", "trackretag", "retag"):
         raise ValueError("Unsupported event: " + event)
     deleting = event.endswith("delete")
     reason = str(payload.get("deleteReason", payload.get("reason", ""))).lower()
@@ -109,6 +111,8 @@ def normalize(payload, source):
         return []
     if deleting and payload.get("deletedFiles") is False:
         return []
+    if event in ("moviedelete","seriesdelete","artistdelete","albumdelete") and payload.get("deletedFiles") is not True:
+        raise ValueError("Whole-item deletion missing affirmative deletedFiles flag")
     entity = payload.get({"radarr":"movie", "sonarr":"series", "lidarr":"artist"}[family]) or {}
     base = entity.get("folderPath") or entity.get("path")
     album = payload.get("album") or {}
@@ -143,21 +147,89 @@ def normalize(payload, source):
     return [(library, kind, translate(directory, source).rstrip("/") + "/", 
              [] if deleting else [translate(p, source) for p in expected]) for directory, expected in groups.items()]
 
-def enqueue(source, library, kind, directory, expected, delay):
+def path_key(value):
+    # Decode once for Kodi URI comparison, but reject traversal, query/fragment
+    # syntax and encoded separators before treating a path as a removal target.
+    return unquote(value).rstrip("/")
+
+def within(path, root):
+    return path_key(path).startswith(path_key(root)+"/")
+
+def safe_media_path(path):
+    if not isinstance(path,str) or not path or any(c in path for c in ("\x00","\r","\n")):
+        return False
+    try:
+        u=urlsplit(path)
+        if u.scheme not in ("nfs","smb","file","") or u.username or u.password:
+            return False
+        if u.scheme in ("nfs","smb") and not u.hostname:
+            return False
+        if not u.scheme and not path.startswith("/"):
+            return False
+        decoded=unquote(path)
+        return not any(p in (".","..") for p in decoded.split("/")) and not re.search(r"%2f|%5c",path,re.I)
+    except ValueError:
+        return False
+
+def event_intent(payload, source, directory, kind):
+    """Retain upstream evidence; never infer a file deletion from a title alone."""
+    event=str(payload.get("eventType","")).lower()
+    family=source["type"]
+    entity=payload.get({"radarr":"movie","sonarr":"series","lidarr":"artist"}[family]) or {}
+    base=entity.get("folderPath") or entity.get("path")
+    old=[]
+    def add(obj, previous=False):
+        if not isinstance(obj,dict):
+            raise ValueError("Invalid old file object")
+        p=obj.get("previousPath" if previous else "path")
+        relative=obj.get("previousRelativePath" if previous else "relativePath")
+        if not p and base and relative:
+            p=posixpath.join(base,relative)
+        if p:
+            translated=translate(p,source)
+            if not safe_media_path(translated):
+                raise ValueError("Unsafe obsolete path")
+            old.append(translated)
+    deleted=payload.get("deletedFiles")
+    if isinstance(deleted,list):
+        for obj in deleted:
+            add(obj)
+    for key in ("renamedMovieFiles","renamedEpisodeFiles","renamedTrackFiles"):
+        for obj in payload.get(key) or []:
+            add(obj,True)
+    if event.endswith("filedelete"):
+        for key in ("movieFile","episodeFile","trackFile"):
+            if payload.get(key):
+                add(payload[key])
+    # AlbumDelete has artist but no album path in upstream Lidarr. Use MBID
+    # to distinguish albums, never treat the entire artist as deleted.
+    album=payload.get("album") or {}
+    identity={k:entity[k] for k in ("id","tmdbId","tvdbId","imdbId","mbId") if k in entity}
+    return {"event":event,"entity":identity,"album_mbid":album.get("mbId",""),
+            "old":sorted(set(old)),"whole":event in ("moviedelete","seriesdelete","artistdelete") and deleted is True,
+            "album_delete":event=="albumdelete" and deleted is True}
+
+def enqueue(source, library, kind, directory, expected, delay, intent=None, event_key=""):
     now = time.time()
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        existing = c.execute("SELECT * FROM jobs WHERE state='queued' AND library=? AND directory=?",
-                             (library, directory)).fetchone()
+        intent=intent or {}
+        if event_key:
+            duplicate=c.execute("SELECT id FROM jobs WHERE source=? AND event_key=? AND directory=? AND state IN ('queued','running')",(source,event_key,directory)).fetchone()
+            if duplicate:
+                return duplicate["id"]
+        # Merge only compatible untouched imports from the same instance and
+        # entity. Never union a delete with an import or overwrite old evidence.
+        existing=None
+        if kind=="scan" and not event_key:
+            existing=c.execute("SELECT * FROM jobs WHERE state='queued' AND attempts=0 AND source=? AND library=? AND directory=? AND kind='scan' AND intent=?",
+                             (source,library,directory,json.dumps(intent,sort_keys=True))).fetchone()
         if existing:
-            kinds = {kind, existing["kind"]}
-            merged = next(iter(kinds)) if len(kinds) == 1 else "refresh"
-            files = sorted(set(json.loads(existing["expected"]) + expected))
-            c.execute("UPDATE jobs SET kind=?,expected=?,due=?,scan_done=0 WHERE id=?",
-                      (merged, json.dumps(files), now + delay, existing["id"]))
+            files=sorted(set(json.loads(existing["expected"])+expected))
+            c.execute("UPDATE jobs SET expected=?,due=? WHERE id=?",(json.dumps(files),now+delay,existing["id"]))
             return existing["id"]
-        return c.execute("INSERT INTO jobs(source,library,kind,directory,expected,due,created) VALUES(?,?,?,?,?,?,?)",
-                         (source, library, kind, directory, json.dumps(expected), now+delay, now)).lastrowid
+        return c.execute("INSERT INTO jobs(source,library,kind,directory,expected,due,created,intent,event_key) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (source,library,kind,directory,json.dumps(expected),now+delay,now,json.dumps(intent,sort_keys=True),event_key)).lastrowid
 
 @app.post("/webhook/<source>")
 def webhook(source):
@@ -171,6 +243,9 @@ def webhook(source):
     event = str(data.get("eventType","")).lower()
     reason = str(data.get("deleteReason",data.get("reason",""))).lower()
     key = media_key(data,s)
+    if event in ("retag","trackretag"):
+        notice(source,key or "unknown","retag","Track retag received; Kodi path scan does not guarantee metadata refresh")
+        return jsonify(accepted=True,jobs=[]),200
     if event in ("manualinteractionrequired","manualinteraction"):
         detail = str(data.get("message") or data.get("reason") or "Arr requires manual intervention")[:1000]
         notice(source,key or str(data.get("downloadId") or "unknown"),"attention",detail)
@@ -182,7 +257,16 @@ def webhook(source):
         return jsonify(accepted=True,jobs=[]),200
     try:
         jobs = normalize(data, s)
-        ids = [enqueue(source, *job, cfg["debounce"]) for job in jobs]
+        # Validate all groups before enqueueing; a malformed group must not
+        # partially submit a multi-album/import event.
+        plans=[]
+        for job in jobs:
+            intent=event_intent(data,s,job[2],job[1])
+            if any(not safe_media_path(p) for p in [job[2]]+job[3]):
+                raise ValueError("Unsafe media path")
+            plans.append((job,intent))
+        key_hash=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        ids=[enqueue(source,*job,cfg["debounce"],intent,key_hash) for job,intent in plans]
     except (ValueError, KeyError, TypeError) as e:
         return jsonify(error=str(e)), 422
     if ids and key and event in ("download","importcomplete","albumdownload","releaseimport"):
@@ -192,6 +276,12 @@ def webhook(source):
     return jsonify(accepted=True, jobs=ids), 202 if ids else 200
 
 class MissingCompletion(TimeoutError):
+    pass
+
+class NeedsAttention(RuntimeError):
+    pass
+
+class DeferredAudio(RuntimeError):
     pass
 
 class JobCancelled(RuntimeError):
@@ -211,7 +301,7 @@ class Kodi:
         self.ws = None
 
     def rpc(self, method, params=None):
-        r = self.session.post(self.cfg["kodi_url"], json={"jsonrpc":"2.0","id":1,"method":method,"params":params or {}}, timeout=20)
+        r = self.session.post(self.cfg["kodi_url"], json={"jsonrpc":"2.0","id":1,"method":method,"params":params or {}}, timeout=self.cfg.get("rpc_timeout",60))
         r.raise_for_status()
         result = r.json()
         if "error" in result:
@@ -293,16 +383,8 @@ class Kodi:
             log.info("Clean preflight verified source listing: %s",safe)
         log.info("Clean preflight passed: %s %s roots",len(roots),media)
 
-    def operate(self, library, action, directory, content=None):
+    def operate(self, library, action, directory, content=None, on_submit=None):
         self.wait_idle()
-        # Drain earlier notifications before submitting this operation.
-        self.ws.settimeout(0.1)
-        try:
-            while True:
-                self.ws.recv()
-        except websocket.WebSocketTimeoutException:
-            pass
-        self.ws.settimeout(2)
         params = {"showdialogs":False}
         if directory and (action == "Scan" or library == "VideoLibrary"):
             params["directory"] = directory
@@ -313,7 +395,17 @@ class Kodi:
             self.wait_idle()
             if library == "VideoLibrary" and directory and content:
                 params["content"] = content
+        # Drain earlier notifications before submitting this operation.
+        self.ws.settimeout(0.1)
+        try:
+            while True:
+                self.ws.recv()
+        except websocket.WebSocketTimeoutException:
+            pass
+        self.ws.settimeout(2)
         log.info("Kodi %s.%s %s", library, action, directory)
+        if on_submit:
+            on_submit()
         if self.rpc(library + "." + action, params) != "OK":
             raise RuntimeError("Kodi did not acknowledge operation")
         started, finished, deadline = False, False, time.monotonic() + self.cfg["timeout"]
@@ -334,15 +426,38 @@ class Kodi:
 
     def records(self, library, directory):
         methods = [("GetMovies","movies","movieid"), ("GetEpisodes","episodes","episodeid")] if library == "VideoLibrary" else [("GetSongs","songs","songid")]
+        family=getattr(self,"family",None)
+        if family=="radarr":
+            methods=[m for m in methods if m[2]=="movieid"]
+        elif family=="sonarr":
+            methods=[m for m in methods if m[2]=="episodeid"]
         records = []
         for method, key, id_key in methods:
-            props = ["file", "playcount", "lastplayed"]
+            props = ["file", "playcount", "lastplayed", "userrating"]
             if library == "VideoLibrary":
-                props += ["resume"] + (["season","episode"] if key == "episodes" else ["uniqueid"])
-            result = self.rpc(library + "." + method, {"properties":props})
-            for item in result.get(key, []):
-                if unquote(item.get("file","")).startswith(unquote(directory)):
-                    records.append({**item,"id_key":id_key})
+                props += ["resume"] + (["season","episode","tvshowid","uniqueid"] if key == "episodes" else ["uniqueid"])
+            else:
+                props += ["musicbrainztrackid","musicbrainzalbumid","disc","track"]
+            # Kodi's filter schema varies, so page the authoritative result
+            # rather than silently accepting truncated or unsupported filters.
+            start=0
+            while True:
+                result=self.rpc(library+"."+method,{"properties":props,"limits":{"start":start,"end":start+500}})
+                items=result.get(key,[])
+                limits=result.get("limits")
+                if not isinstance(items,list) or not isinstance(limits,dict) or not isinstance(limits.get("total"),int):
+                    raise RuntimeError("Incomplete Kodi record enumeration: "+method)
+                for item in items:
+                    if not directory or within(item.get("file",""),directory):
+                        records.append({**item,"id_key":id_key})
+                end=limits.get("end")
+                if not isinstance(end,int) or end<start or end-start!=len(items):
+                    raise RuntimeError("Invalid Kodi pagination: "+method)
+                if end>=limits["total"]:
+                    break
+                if end==start:
+                    raise RuntimeError("Kodi pagination made no progress: "+method)
+                start=end
         return records
 
     def restore(self, library, old, new):
@@ -423,12 +538,22 @@ def scan_and_verify(k, cfg, job, expected):
         roots = [unquote(root).rstrip("/") for root in source.get("mappings", {}).values()]
         if not target or not any(target.startswith(root + "/") for root in roots) or target in roots:
             raise RuntimeError("Refusing non-targeted Arr scan: " + directory)
-        if kind == "scan" and expected and not missing_paths(k, library, directory, expected):
-            log.info("Import already indexed: %s", directory)
-            return
         k.wait_idle()
         refresh_scan_directory(k, directory, expected)
-    k.operate(library, "Scan", directory)
+        if kind == "scan" and expected and not missing_paths(k, library, directory, expected):
+            log.info("Import already indexed and visible: %s", directory)
+            return
+    try:
+        k.operate(library, "Scan", directory)
+    except MissingCompletion:
+        # A missing event is not proof of failed indexing. Do not issue a
+        # second scan until the expected result and Kodi idle are checked.
+        if not targeted or not expected:
+            raise
+        k.wait_idle()
+        if missing_paths(k,library,directory,expected):
+            raise
+        log.info("Scan result verified despite missing notifications")
     if not expected:
         return
     missing = missing_paths(k, library, directory, expected)
@@ -474,76 +599,279 @@ def indexed_paths_verified(k, library, directory, expected):
         log.info("Could not positively verify indexed media paths for %s",directory)
         return False
 
-def process(job, cfg):
-    k = Kodi(cfg)
+def phase(job_id, name, detail, **values):
+    allowed={"snapshot","snapshot_saved","scan_done","due"}
+    if set(values)-allowed:
+        raise ValueError("Unknown checkpoint")
+    fields={"phase":name,"detail":detail,**values}
+    with db() as c:
+        c.execute("UPDATE jobs SET "+",".join(k+"=?" for k in fields)+" WHERE id=?",(*fields.values(),job_id))
+    log.info("Job %s phase=%s: %s",job_id,name,detail)
+
+def native_submit(job_id,detail):
+    check_stop(job_id)
+    phase(job_id,"native_clean",detail)
+
+def media_identity(row):
+    kind=row.get("id_key")
+    ids=row.get("uniqueid") or {}
+    if kind=="movieid":
+        return ("movie",ids.get("tmdb") or ids.get("imdb")) if ids.get("tmdb") or ids.get("imdb") else None
+    if kind=="episodeid" and row.get("tvshowid") is not None and row.get("season") is not None and row.get("episode") is not None:
+        return ("episode",row["tvshowid"],row["season"],row["episode"])
+    if kind=="songid" and row.get("musicbrainztrackid") and row.get("musicbrainzalbumid"):
+        return ("song",row["musicbrainztrackid"],row["musicbrainzalbumid"],row.get("disc"),row.get("track"))
+    return None
+
+def file_presence(k,path,roots):
+    """Return present/absent using positive parent listings, never network errors.
+    Require a readable, nonempty configured root; descend only the target path.
+    """
+    if not safe_media_path(path):
+        raise NeedsAttention("Unsupported or ambiguous media path")
+    candidates=[r for r in roots if safe_media_path(r) and within(path,r)]
+    if not candidates:
+        raise NeedsAttention("Path outside configured source")
+    root=max(candidates,key=len).rstrip("/")+"/"
+    parts=path_key(path)[len(path_key(root))+1:].split("/")
+    current=root
+    for i,part in enumerate(parts):
+        result=k.rpc("Files.GetDirectory",{"directory":current,"media":"files"})
+        entries=result.get("files")
+        if not isinstance(entries,list) or not entries:
+            raise RuntimeError("Cannot prove path absence: directory unavailable or empty: "+current)
+        target=path_key(current)+"/"+part
+        matches=[x for x in entries if isinstance(x,dict) and path_key(x.get("file",""))==target]
+        if not matches:
+            return False
+        if len(matches)!=1:
+            raise NeedsAttention("Ambiguous Kodi directory listing")
+        if i==len(parts)-1:
+            if matches[0].get("filetype")!="file":
+                raise NeedsAttention("Expected media path is not a regular file")
+            return True
+        if matches[0].get("filetype")!="directory":
+            raise NeedsAttention("Unexpected Kodi path type")
+        current=matches[0]["file"].rstrip("/")+"/"
+    raise NeedsAttention("Invalid file path")
+
+def records_for(k,library,directory,old_paths):
+    # Query once per required directory, deduplicate records by type and ID.
+    scopes={directory}
+    for p in old_paths:
+        if not within(p,directory):
+            scopes.add(p.rsplit("/",1)[0]+"/")
+    rows=k.records(library,directory if len(scopes)==1 else "")
+    return list({(r["id_key"],r[r["id_key"]]):r for r in rows if any(within(r["file"],scope) for scope in scopes)}.values())
+
+def get_current(k,library,row):
+    kind=row["id_key"]
+    methods={"movieid":("GetMovieDetails","moviedetails"),"episodeid":("GetEpisodeDetails","episodedetails"),"songid":("GetSongDetails","songdetails")}
+    method,key=methods[kind]
+    props=["file","playcount","lastplayed","userrating"]
+    props+=({"movieid":["uniqueid","resume"],"episodeid":["tvshowid","season","episode","uniqueid","resume"],"songid":["musicbrainztrackid","musicbrainzalbumid","disc","track"]}[kind])
+    value=k.rpc(library+"."+method,{kind:row[kind],"properties":props}).get(key)
+    if not isinstance(value,dict) or value.get(kind)!=row[kind] or path_key(value.get("file",""))!=path_key(row["file"]):
+        raise NeedsAttention("Kodi record changed before reconciliation")
+    return {**value,"id_key":kind}
+
+def restore_verified(k,library,old,new,expected):
+    """Transfer only one-to-one identities, never overwrite populated state."""
+    targets=[n for n in new if path_key(n["file"]) in {path_key(p) for p in expected}]
+    for n in targets:
+        ident=media_identity(n)
+        matches=[o for o in old if ident is not None and media_identity(o)==ident and ((o["id_key"],o[o["id_key"]])!=(n["id_key"],n[n["id_key"]]) or path_key(o["file"])!=path_key(n["file"]))]
+        if len(matches)!=1 or sum(media_identity(x)==ident for x in targets)!=1:
+            continue
+        o=matches[0]
+        current=get_current(k,library,n)
+        if media_identity(current)!=ident:
+            raise NeedsAttention("Replacement identity changed")
+        if current.get("playcount") or current.get("lastplayed") or (current.get("resume") or {}).get("position"):
+            continue
+        props={}
+        for key in ("playcount","lastplayed","userrating","resume"):
+            if key=="resume" and library=="AudioLibrary":
+                continue
+            if o.get(key) and not current.get(key):
+                props[key]=o[key]
+            elif key=="resume" and (o.get(key) or {}).get("position") and not (current.get(key) or {}).get("position"):
+                props[key]=o[key]
+        if props:
+            kind=n["id_key"]
+            method={"movieid":"SetMovieDetails","episodeid":"SetEpisodeDetails","songid":"SetSongDetails"}[kind]
+            if k.rpc(library+"."+method,{kind:n[kind],**props})!="OK":
+                raise RuntimeError("Playback state update not acknowledged")
+            readback=get_current(k,library,n)
+            for key,value in props.items():
+                actual=readback.get(key)
+                if key=="resume":
+                    if abs((actual or {}).get("position",0)-value["position"])>1:
+                        raise NeedsAttention("Resume verification failed")
+                elif actual!=value:
+                    raise NeedsAttention("Playback state verification failed: "+key)
+
+def planned_removals(k,library,job,intent,old,new,expected,roots):
+    expected_keys={path_key(p) for p in expected}
+    old_keys={path_key(p) for p in intent.get("old",[])}
+    expected_records=[r for r in new if path_key(r["file"]) in expected_keys]
+    candidates=[]
+    for row in new:
+        path=path_key(row["file"])
+        if path in expected_keys:
+            continue
+        exact=path in old_keys
+        whole=intent.get("whole") and within(row["file"],job["directory"])
+        album=intent.get("album_delete") and intent.get("album_mbid") and row.get("musicbrainzalbumid")==intent["album_mbid"] and within(row["file"],job["directory"])
+        # Legacy upgrades have no old paths. Only consider an indexed record
+        # matching an unambiguous replacement identity in the same folder.
+        inferred=job["kind"]=="refresh" and not old_keys and within(row["file"],job["directory"]) and media_identity(row) is not None and sum(media_identity(x)==media_identity(row) for x in expected_records)==1
+        if not (exact or whole or album or inferred):
+            continue
+        if file_presence(k,row["file"],roots):
+            if job["kind"]=="clean":
+                raise NeedsAttention("Deletion reported but media file still exists")
+            continue
+        if job["kind"]=="refresh" and (media_identity(row) is None or sum(media_identity(r)==media_identity(row) for r in expected_records)!=1):
+            raise NeedsAttention("Cannot match obsolete item to exactly one verified replacement")
+        if file_presence(k,row["file"],roots):
+            raise RuntimeError("Media visibility changed during verification")
+        candidates.append(row)
+    if job["kind"]=="clean" and not (old_keys or intent.get("whole") or (intent.get("album_delete") and intent.get("album_mbid"))):
+        raise NeedsAttention("Deletion event lacks exact file or verified entity scope")
+    if job["kind"]=="refresh" and not expected:
+        raise NeedsAttention("Refresh lacks replacement evidence")
+    # Any explicit old path not returned is already absent from the queried
+    # library; do not use its Arr ID as a Kodi database ID.
+    return candidates
+
+def process(job,cfg):
+    job=dict(job)
+    k=Kodi(cfg)
     try:
-        k.connect()
-        directory, library, kind = job["directory"], job["library"], job["kind"]
-        expected = json.loads(job["expected"])
-        old = json.loads(job["snapshot"])
-        if kind == "refresh" and not old:
-            old = k.records(library, directory)
-            with db() as c:
-                c.execute("UPDATE jobs SET snapshot=? WHERE id=?", (json.dumps(old),job["id"]))
-        # Scan first so valid replacement is discovered before removing obsolete records.
         check_stop(job["id"])
-        family = cfg["sources"].get(job["source"],{}).get("type")
-        targeted_refresh = kind == "refresh" and family in ("radarr","sonarr","lidarr") and bool(directory and expected)
-        if targeted_refresh:
-            target = unquote(directory).rstrip("/")
-            roots = [unquote(root).rstrip("/") for root in cfg["sources"][job["source"]].get("mappings",{}).values()]
-            if not any(target.startswith(root+"/") for root in roots):
-                raise RuntimeError("Refusing non-targeted Arr refresh: "+directory)
-        detail = "Kodi completion notifications received; expected paths checked where supplied"
-        if kind in ("scan","refresh"):
-            # Reuse only a persisted, successful scan of this same unchanged payload.
-            if targeted_refresh and dict(job).get("scan_done") and not missing_paths(k,library,directory,expected):
-                k.wait_idle()
-                refresh_scan_directory(k,directory,expected)
-                log.info("Resuming job %s after verified scan",job["id"])
-            else:
-                scan_and_verify(k, cfg, job, expected)
-                with db() as c:
-                    c.execute("UPDATE jobs SET scan_done=1 WHERE id=?",(job["id"],))
-        if kind in ("clean","refresh"):
-            check_stop(job["id"])
-            content = {"radarr":"movies","sonarr":"tvshows"}.get(family)
-            if library == "VideoLibrary" and directory and not content:
-                families = {s["type"] for s in cfg["sources"].values() if s["type"] != "lidarr"
-                            for root in s["mappings"].values()
-                            if directory.rstrip("/") == root.rstrip("/") or directory.startswith(root.rstrip("/")+"/")}
-                if len(families) != 1:
-                    raise RuntimeError("Cannot determine video content type for targeted clean")
-                content = {"radarr":"movies","sonarr":"tvshows"}[families.pop()]
-            # A targeted refresh needs no cleanup when every indexed file is
-            # still present and all replacements are confirmed. Never skip an
-            # explicit clean or an unverified/manual refresh.
-            if targeted_refresh and indexed_paths_verified(k,library,directory,expected):
-                log.info("Job %s clean unnecessary: all indexed and replacement paths verified",job["id"])
-                detail = "Scan confirmed; clean unnecessary: indexed paths verified"
-            else:
+        k.connect()
+        directory,library,kind=job["directory"],job["library"],job["kind"]
+        expected=json.loads(job["expected"])
+        source=cfg["sources"].get(job["source"],{})
+        family=source.get("type")
+        k.family=family
+        if job["source"]=="manual":
+            if directory and kind in ("clean","refresh"):
+                raise NeedsAttention("Targeted manual clean is not safe on this Kodi version; use explicit global maintenance")
+            if kind in ("scan","refresh"):
+                phase(job["id"],"scan","Manual library scan")
+                k.operate(library,"Scan",directory)
+            if kind in ("clean","refresh"):
                 check_stop(job["id"])
-                try:
-                    k.operate(library,"Clean",directory,content)
-                except MissingCompletion:
-                    # A targeted video refresh can verify the desired result
-                    # even if Kodi does not send both events. Global audio or
-                    # manual clean completion cannot be inferred from a folder.
-                    if not targeted_refresh or library != "VideoLibrary":
-                        raise
-                    k.wait_idle()
-                    k.verify_clean_sources(library)
-                    if not indexed_paths_verified(k,library,directory,expected):
-                        raise
-                    log.warning("Job %s clean notifications incomplete; targeted library result verified",job["id"])
-                    detail = "Targeted library result verified; clean notifications incomplete"
-        if kind == "refresh":
-            new = k.records(library,directory)
-            k.restore(library,old,new)
-            found = {unquote(x.get("file","")) for x in new}
-            if any(unquote(p) not in found for p in expected):
-                raise RuntimeError("Replacement missing after clean")
-        return detail
+                phase(job["id"],"clean_preflight","Manual global clean safety checks")
+                k.operate(library,"Clean","",on_submit=lambda:native_submit(job["id"],"Manual global clean issued"))
+            return "Manual operation completion notifications received"
+        if family not in ("sonarr","radarr","lidarr"):
+            raise NeedsAttention("Source no longer exists")
+        roots=list(source.get("mappings",{}).values())
+        intent=json.loads(job.get("intent") or "{}")
+        old_paths=intent.get("old",[])
+        if not safe_media_path(directory) or not any(within(directory,r) for r in roots):
+            raise NeedsAttention("Refusing non-targeted Arr operation")
+        if library!=("AudioLibrary" if family=="lidarr" else "VideoLibrary"):
+            raise NeedsAttention("Source library type changed")
+        if any(not safe_media_path(p) or not any(within(p,r) for r in roots) for p in expected+old_paths):
+            raise NeedsAttention("Media path outside source mapping")
+        if any(not within(p,directory) for p in expected):
+            raise NeedsAttention("Expected file outside target folder")
+        if kind in ("scan","refresh") and not expected:
+            raise NeedsAttention("Import lacks exact expected media files")
+        old=json.loads(job["snapshot"])
+        if kind!="scan" and not job.get("snapshot_saved"):
+            phase(job["id"],"snapshot","Capturing existing media records")
+            old=records_for(k,library,directory,old_paths)
+            phase(job["id"],"snapshot","Snapshot saved",snapshot=json.dumps(old),snapshot_saved=1)
+        if kind in ("scan","refresh"):
+            phase(job["id"],"scan","Verifying imported files")
+            if job.get("scan_done") and not missing_paths(k,library,directory,expected):
+                refresh_scan_directory(k,directory,expected)
+            else:
+                scan_and_verify(k,cfg,job,expected)
+            phase(job["id"],"scan_verified","Replacement indexed",scan_done=1)
+        if kind=="scan":
+            return "Expected media indexed"
+        check_stop(job["id"])
+        k.wait_idle()
+        phase(job["id"],"reconcile","Checking exact obsolete paths")
+        new=records_for(k,library,directory,old_paths)
+        if any(path_key(p) not in {path_key(r["file"]) for r in new} for p in expected):
+            raise RuntimeError("Expected files missing from Kodi library")
+        candidates=planned_removals(k,library,job,intent,old,new,expected,roots)
+        if RECONCILE_PREVIEW and candidates:
+            for r in candidates:
+                log.info("Job %s preview obsolete %s=%s path=%s",job["id"],r["id_key"],r[r["id_key"]],r["file"])
+            raise NeedsAttention("Preview: "+str(len(candidates))+" obsolete record(s) verified; no removal performed (see Logs for exact IDs and paths)")
+        if kind=="refresh" and not RECONCILE_PREVIEW:
+            phase(job["id"],"restore","Verifying playback preservation")
+            restore_verified(k,library,old,new,expected)
+        if candidates and library=="AudioLibrary":
+            if not cfg["allow_global_clean"]:
+                raise NeedsAttention("Music cleanup requires explicitly enabled global cleaning")
+            if job.get("phase")!="audio_pending":
+                phase(job["id"],"audio_pending","Waiting to consolidate music cleaning",due=time.time()+60)
+                raise DeferredAudio()
+            # Delay until queued music scans have been checkpointed. Each
+            # subsequent cleanup checks actual results and skips if already done.
+            with db() as c:
+                pending=c.execute("SELECT 1 FROM jobs WHERE id!=? AND library='AudioLibrary' AND state IN ('queued','failed') AND dismissed IS NULL AND kind IN ('scan','refresh') AND scan_done=0 LIMIT 1",(job["id"],)).fetchone()
+            if pending:
+                phase(job["id"],"audio_pending","Waiting for pending music imports",due=time.time()+60)
+                raise DeferredAudio()
+            phase(job["id"],"clean_preflight","Consolidated global music cleanup safety checks")
+            check_stop(job["id"])
+            k.operate("AudioLibrary","Clean","",on_submit=lambda:native_submit(job["id"],"Global music cleanup issued"))
+        elif candidates:
+            # Omega's RemoveMovie cascades to alternate video assets, but its
+            # JSON-RPC movie fields cannot enumerate all those assets. Do not
+            # delete a movie ID on that version without an explicit manual clean.
+            if any(r["id_key"]=="movieid" for r in candidates):
+                if not cfg["allow_global_clean"]:
+                    raise NeedsAttention("Movie cleanup requires native clean with broad safety checks because alternate movie assets cannot be enumerated")
+                # Keep Kodi's version-aware native cleanup with full preflight
+                # for Radarr only. Never substitute a global clean on failure.
+                if any(not within(r["file"],directory) for r in candidates):
+                    raise NeedsAttention("Cross-folder movie move requires manual cleanup")
+                phase(job["id"],"clean_preflight","Movie native clean safety checks")
+                check_stop(job["id"])
+                k.operate("VideoLibrary","Clean",directory,"movies",on_submit=lambda:native_submit(job["id"],"Targeted native movie clean issued"))
+            else:
+                phase(job["id"],"remove","Removing confirmed obsolete episode records")
+            for row in (r for r in candidates if r["id_key"]!="movieid"):
+                check_stop(job["id"])
+                current=get_current(k,library,row)
+                saved=next((r for r in old if r["id_key"]==current["id_key"] and r[r["id_key"]]==current[current["id_key"]]),None)
+                if media_identity(current)!=media_identity(row):
+                    raise NeedsAttention("Obsolete media identity changed")
+                if kind=="refresh" and (not saved or any(current.get(x)!=saved.get(x) for x in ("playcount","resume","lastplayed","userrating"))):
+                    raise NeedsAttention("Playback state changed after snapshot; removal deferred")
+                if file_presence(k,current["file"],roots) or file_presence(k,current["file"],roots):
+                    raise NeedsAttention("Obsolete path reappeared; removal stopped")
+                if current["id_key"]!="episodeid":
+                    raise NeedsAttention("Unsupported individual removal type")
+                for replacement in (r for r in new if path_key(r["file"]) in {path_key(p) for p in expected}):
+                    get_current(k,library,replacement)
+                if any(not file_presence(k,p,roots) for p in expected):
+                    raise NeedsAttention("Replacement file no longer visible")
+                if k.rpc("VideoLibrary.RemoveEpisode",{"episodeid":current["episodeid"]})!="OK":
+                    raise RuntimeError("Kodi did not acknowledge record removal")
+        phase(job["id"],"verify","Verifying library result")
+        final=records_for(k,library,directory,old_paths)
+        final_ids={(r["id_key"],r[r["id_key"]]) for r in final}
+        if any((r["id_key"],r[r["id_key"]]) in final_ids for r in candidates):
+            raise NeedsAttention("Obsolete records remain after maintenance")
+        if any(path_key(p) not in {path_key(r["file"]) for r in final} for p in expected):
+            raise NeedsAttention("Replacement missing after maintenance")
+        if intent.get("whole") and family=="sonarr":
+            # Removing episode records is not equivalent to removing a series
+            # possibly linked to other Kodi locations.
+            raise NeedsAttention("Series deletion: episode records reconciled; confirm series container manually")
+        return ("Preview: targeted paths verified; playback state unchanged" if RECONCILE_PREVIEW else "Targeted library result verified; "+str(len(candidates))+" obsolete record(s) removed")
     finally:
         k.close()
 
@@ -553,16 +881,27 @@ def prune_history(c, days):
     # Legacy jobs have no completion timestamp; keep them for a full retention
     # period after the first migration rather than guessing when they finished.
     cutoff=time.time()-days*86400
-    return c.execute("DELETE FROM jobs WHERE (state IN ('completed','cancelled') AND finished IS NOT NULL AND finished<?) OR (state='failed' AND dismissed IS NOT NULL AND dismissed<?)",(cutoff,cutoff)).rowcount
+    return c.execute("DELETE FROM jobs WHERE phase!='native_clean' AND ((state IN ('completed','cancelled') AND finished IS NOT NULL AND finished<?) OR (state='failed' AND dismissed IS NOT NULL AND dismissed<?))",(cutoff,cutoff)).rowcount
 
-def record_failure(job, detail, duration):
+def record_failure(job, detail, duration, terminal=False):
     now=time.time()
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         c.execute("""UPDATE jobs SET state=CASE WHEN stop_requested=1 THEN 'cancelled' ELSE ? END,
-                  due=?,detail=?,finished=?,duration=? WHERE id=?""",
-                  ("failed" if job["attempts"]>=4 else "queued",now+min(300,15*2**min(job["attempts"],8)),detail,now,duration,job["id"]))
+                  due=?,last_error=?,detail=?,finished=?,duration=? WHERE id=?""",
+                  ("failed" if terminal or job["attempts"]>=4 else "queued",now+min(300,15*2**min(job["attempts"],8)),detail,detail,now,duration,job["id"]))
         return c.execute("SELECT state FROM jobs WHERE id=?",(job["id"],)).fetchone()["state"]
+
+def running_heartbeat():
+    while True:
+        time.sleep(30)
+        try:
+            with db() as c:
+                row=c.execute("SELECT id,phase,started FROM jobs WHERE state='running' ORDER BY id LIMIT 1").fetchone()
+            if row:
+                log.info("Active job heartbeat: id=%s phase=%s elapsed=%.0fs",row["id"],row["phase"],max(0,time.time()-(row["started"] or time.time())))
+        except Exception:
+            log.exception("Heartbeat error")
 
 def worker():
     # A process-level lock protects against multiple server processes sharing /config.
@@ -573,10 +912,12 @@ def worker():
         log.warning("Queue worker lock already held; this process will not process jobs")
         return
     log.info("Queue worker started; exclusive lock acquired")
+    threading.Thread(target=running_heartbeat,daemon=True).start()
     last_status = None
     heartbeat = 0
     with db() as c:
         c.execute("UPDATE jobs SET state='cancelled',finished=?,detail='Stopped before restart; Kodi operation state unknown' WHERE state='running' AND stop_requested=1",(time.time(),))
+        c.execute("UPDATE jobs SET state='failed',detail='Interrupted native clean; confirm Kodi state before manual retry',last_error='Interrupted native clean' WHERE state='running' AND phase='native_clean'")
         c.execute("UPDATE jobs SET state='queued',due=? WHERE state='running'", (time.time(),))
     while True:
         try:
@@ -598,9 +939,10 @@ def worker():
                 continue
             with db() as c:
                 c.execute("BEGIN IMMEDIATE")
-                row = c.execute("SELECT * FROM jobs WHERE state='queued' AND due<=? ORDER BY id LIMIT 1",(time.time(),)).fetchone()
+                barrier=c.execute("SELECT id FROM jobs WHERE phase='native_clean' AND state IN ('failed','cancelled','queued') LIMIT 1").fetchone()
+                row=None if barrier else c.execute("SELECT * FROM jobs WHERE state='queued' AND due<=? ORDER BY CASE WHEN phase='audio_pending' THEN 1 ELSE 0 END,id LIMIT 1",(time.time(),)).fetchone()
                 if row:
-                    c.execute("UPDATE jobs SET state='running',attempts=attempts+1,started=?,finished=NULL,duration=NULL WHERE id=?",(time.time(),row["id"]))
+                    c.execute("UPDATE jobs SET state='running',attempts=attempts+1,started=?,finished=NULL,duration=NULL,detail='Starting attempt' WHERE id=?",(time.time(),row["id"]))
             if not row:
                 time.sleep(1)
                 continue
@@ -609,11 +951,17 @@ def worker():
                 attempt_started=time.monotonic()
                 detail = process(row,cfg)
                 with db() as c:
-                    c.execute("UPDATE jobs SET state='completed',detail=?,finished=?,duration=? WHERE id=?",(detail,time.time(),time.monotonic()-attempt_started,row["id"]))
+                    c.execute("UPDATE jobs SET state='completed',phase='done',detail=?,finished=?,duration=? WHERE id=?",(detail,time.time(),time.monotonic()-attempt_started,row["id"]))
                 log.info("Job %s completed",row["id"])
+            except DeferredAudio:
+                with db() as c:
+                    c.execute("UPDATE jobs SET state=CASE WHEN stop_requested=1 THEN 'cancelled' ELSE 'queued' END,attempts=MAX(0,attempts-1) WHERE id=?",(row["id"],))
+                log.info("Job %s waiting for consolidated audio cleanup",row["id"])
             except Exception as e:
                 detail = str(e)
-                state=record_failure(row,detail,time.monotonic()-attempt_started)
+                with db() as c:
+                    native=c.execute("SELECT phase FROM jobs WHERE id=?",(row["id"],)).fetchone()["phase"]=="native_clean"
+                state=record_failure(row,detail,time.monotonic()-attempt_started,native or isinstance(e,(NeedsAttention,MissingCompletion)))
                 if state=="cancelled":
                     log.info("Job %s cancelled: %s",row["id"],detail)
                 else:
@@ -626,7 +974,7 @@ def worker():
 def home():
     return render_template("index.html")
 
-JOB_COLUMNS="id,source,library,kind,directory,state,attempts,detail,created,started,finished,duration,dismissed,due,stop_requested"
+JOB_COLUMNS="id,source,library,kind,directory,state,attempts,detail,created,started,finished,duration,dismissed,due,stop_requested,phase,last_error"
 ACTIVE="state IN ('queued','running') OR (state='failed' AND dismissed IS NULL)"
 HISTORY="state IN ('completed','failed','cancelled')"
 
@@ -646,8 +994,9 @@ def status():
                     state="dismissed"
             counts[state]=counts.get(state,0)+r["n"]
         notices=[dict(r) for r in c.execute("SELECT * FROM notices ORDER BY created DESC LIMIT 200")]
+        barrier=[dict(r) for r in c.execute("SELECT id,detail FROM jobs WHERE phase='native_clean' AND state IN ('failed','cancelled','queued')")]
     cfg=config()
-    return jsonify(jobs=rows,counts=counts,notices=notices,configured=bool(cfg["kodi_url"] and cfg["notification_url"]),sources=list(cfg["sources"]))
+    return jsonify(jobs=rows,counts=counts,notices=notices,barrier=barrier,preview=RECONCILE_PREVIEW,configured=bool(cfg["kodi_url"] and cfg["notification_url"]),sources=list(cfg["sources"]))
 
 @app.get("/api/history")
 def history():
@@ -659,6 +1008,15 @@ def history():
         total=c.execute("SELECT COUNT(*) FROM jobs WHERE "+HISTORY).fetchone()[0]
         rows=[dict(r) for r in c.execute("SELECT "+JOB_COLUMNS+" FROM jobs WHERE "+HISTORY+" ORDER BY COALESCE(finished,created) DESC,id DESC LIMIT 100 OFFSET ?",((page-1)*100,))]
     return jsonify(jobs=rows,total=total,page=page,page_size=100)
+
+@app.post("/api/jobs/acknowledge-clean/<int:job_id>")
+def acknowledge_clean(job_id):
+    if (request.get_json(silent=True) or {}).get("confirmed") is not True:
+        return jsonify(error="Confirm Kodi has finished cleaning before resuming"),400
+    with db() as c:
+        n=c.execute("UPDATE jobs SET phase='pending',state=CASE WHEN state='queued' THEN 'failed' ELSE state END WHERE id=? AND phase='native_clean' AND state IN ('failed','cancelled','queued')",(job_id,)).rowcount
+    log.warning("Operator acknowledged Kodi clean state for job %s: %s",job_id,bool(n))
+    return jsonify(acknowledged=bool(n))
 
 @app.post("/api/jobs/cancel/<int:job_id>")
 def cancel_job(job_id):
@@ -690,7 +1048,7 @@ def dismiss_job(job_id):
 @app.post("/api/jobs/retry-all")
 def retry_all():
     with db() as c:
-        n=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL,stop_requested=0,scan_done=0 WHERE state='failed' AND dismissed IS NULL",(time.time(),)).rowcount
+        n=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL,stop_requested=0 WHERE state='failed' AND dismissed IS NULL AND phase!='native_clean'",(time.time(),)).rowcount
     log.info("Requeued %s unresolved failed jobs",n)
     return jsonify(requeued=n)
 
@@ -704,7 +1062,7 @@ def dismiss_all():
 @app.post("/api/history/clear")
 def clear_history():
     with db() as c:
-        n=c.execute("DELETE FROM jobs WHERE state IN ('completed','cancelled') OR (state='failed' AND dismissed IS NOT NULL)").rowcount
+        n=c.execute("DELETE FROM jobs WHERE phase!='native_clean' AND (state IN ('completed','cancelled') OR (state='failed' AND dismissed IS NOT NULL))").rowcount
     log.info("Cleared %s history records",n)
     return jsonify(removed=n)
 
@@ -716,8 +1074,10 @@ def get_settings():
 def put_settings():
     cfg = request.get_json(silent=True)
     try:
-        if isinstance(cfg,dict) and "history_retention_days" not in cfg:
-            cfg["history_retention_days"]=config()["history_retention_days"]
+        if isinstance(cfg,dict):
+            for key in ("history_retention_days","rpc_timeout"):
+                if key not in cfg:
+                    cfg[key]=config()[key]
         if not isinstance(cfg,dict) or set(cfg) != set(DEFAULT):
             raise ValueError("Settings keys must match the supplied template")
         for key, prefix in (("kodi_url",("http://","https://")),("notification_url",("ws://","wss://"))):
@@ -733,6 +1093,8 @@ def put_settings():
             raise ValueError("Kodi credentials must be strings")
         if type(cfg["timeout"]) is not int or type(cfg["debounce"]) is not int or not isinstance(cfg["sources"],dict):
             raise ValueError("Invalid settings types")
+        if type(cfg["rpc_timeout"]) is not int or not 5 <= cfg["rpc_timeout"] <= 300:
+            raise ValueError("RPC timeout must be 5–300 seconds")
         if not 10 <= cfg["timeout"] <= 3600 or not 0 <= cfg["debounce"] <= 300 or type(cfg["allow_global_clean"]) is not bool:
             raise ValueError("Invalid timeout, debounce or clean setting")
         if type(cfg["history_retention_days"]) not in (int,float) or not 0 <= cfg["history_retention_days"] <= 3650:
@@ -985,7 +1347,7 @@ def logs():
 @app.post("/api/retry/<int:job_id>")
 def retry(job_id):
     with db() as c:
-        count=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL,stop_requested=0,scan_done=0 WHERE id=? AND state='failed'",(time.time(),job_id)).rowcount
+        count=c.execute("UPDATE jobs SET state='queued',attempts=0,due=?,dismissed=NULL,finished=NULL,duration=NULL,started=NULL,stop_requested=0,scan_done=0 WHERE id=? AND state='failed' AND phase!='native_clean'",(time.time(),job_id)).rowcount
     return jsonify(requeued=bool(count))
 
 @app.post("/api/<media>/<action>")

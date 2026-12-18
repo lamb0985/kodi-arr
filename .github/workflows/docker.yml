@@ -1,4 +1,4 @@
-name: Test and publish Docker image
+name: Test and publish Kodi-arr candidate
 on:
   push:
     branches: [main]
@@ -35,4 +35,6 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: lamb0985/kodi-arr:latest
+          tags: |
+            lamb0985/kodi-arr:candidate
+            lamb0985/kodi-arr:reconcile-${{ github.sha }}

@@ -38,5 +38,6 @@
         "/data/media/music": "nfs://192.168.1.15/mnt/user/data/media/music"
       }
     }
-  }
+  },
+  "rpc_timeout": 60
 }

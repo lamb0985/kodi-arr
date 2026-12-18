@@ -23,9 +23,10 @@ class Tests(unittest.TestCase):
     def test_queue(self):
         a=enqueue("a","VideoLibrary","scan","nfs://host/a/",["a"],10)
         b=enqueue("b","VideoLibrary","clean","nfs://host/a/",[],10)
-        self.assertEqual(a,b)
+        self.assertNotEqual(a,b)
         with db() as c:
-            self.assertEqual(c.execute("SELECT kind FROM jobs WHERE id=?",(a,)).fetchone()[0],"refresh")
+            self.assertEqual(c.execute("SELECT kind FROM jobs WHERE id=?",(a,)).fetchone()[0],"scan")
+            self.assertEqual(c.execute("SELECT kind FROM jobs WHERE id=?",(b,)).fetchone()[0],"clean")
     def test_auth(self):
         self.assertEqual(app.test_client().get("/").status_code,401)
         self.assertEqual(app.test_client().get("/",auth=("admin","admin")).status_code,200)
@@ -270,11 +271,11 @@ class Tests(unittest.TestCase):
         from unittest.mock import Mock
         directory="nfs://host/media/4k/Movie/"
         file=directory+"new.mkv"
-        k=Mock()
+        k=self.target_mock(directory,file)
         k.records.return_value=[{"file":file}]
         scan_and_verify(k,{"sources":{"radarr4k":self.source}},{"source":"radarr4k","library":"VideoLibrary","kind":"scan","directory":directory},[file])
         k.operate.assert_not_called()
-        k.rpc.assert_not_called()
+        self.assertGreater(k.rpc.call_count,0)
 
     def test_movie_import_missing_directory_fails_before_scan(self):
         from app import scan_and_verify
@@ -328,15 +329,17 @@ class Tests(unittest.TestCase):
         k.operate.assert_called_once_with("VideoLibrary","Scan","")
         k.rpc.assert_not_called()
 
-    def test_movie_delete_only_cleans(self):
-        from app import process, DEFAULT
+    def test_legacy_movie_delete_without_evidence_requires_attention(self):
+        from app import process, DEFAULT, NeedsAttention
         from unittest.mock import Mock, patch
         directory="nfs://host/media/4k/Movie/"
         k=Mock()
+        k.records.return_value=[]
         job={"id":-1,"source":"radarr4k","library":"VideoLibrary","kind":"clean","directory":directory,"expected":"[]","snapshot":"[]"}
         with patch("app.Kodi",return_value=k):
-            process(job,{**DEFAULT,"sources":{"radarr4k":self.source}})
-        k.operate.assert_called_once_with("VideoLibrary","Clean",directory,"movies")
+            with self.assertRaises(NeedsAttention):
+                process(job,{**DEFAULT,"sources":{"radarr4k":self.source}})
+        k.operate.assert_not_called()
 
     def test_fractional_retention_and_retry_all(self):
         import time

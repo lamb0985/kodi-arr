@@ -8,6 +8,23 @@ Centralized Kodi scanning and cleanup manager for Radarr, Sonarr and Lidarr.
 
 **Live validation:** a Radarr movie replacement and manual video cleaning completed successfully on Kodi Headless Omega, including user-confirmed playback-state preservation for that test. Sonarr, Lidarr, rename, deletion and other upgrade cases still require independent live validation. Test automated cleaning against a backup. This service never writes media files or directly modifies MariaDB.
 
+## Reconciliation candidate — validation release
+
+The `candidate` and immutable `reconcile-<commit-sha>` tags are validation images.
+The previous `latest` remains available. Back up the persistent /config volume
+and Kodi database before testing. Use a separate test Kodi database or a copied
+/config directory when possible; do not run two workers against the same Kodi.
+For in-place testing, stop the previous container before changing its image.
+
+The candidate defaults to `RECONCILE_PREVIEW=True`. Webhook scans still run,
+but automatic obsolete-record removal and playback-state transfers are not
+performed. A job requiring removal goes to Needs Attention with an exact
+candidate count; this is intentional, not a retry loop. Explicit manual global
+maintenance remains a confirmed operation. After reviewing the preview against
+a backed-up Kodi test library, an operator may explicitly set
+`RECONCILE_PREVIEW=False` to exercise the removal and restoration paths.
+No direct database writes or physical file deletion are performed.
+
 ## Deployment
 
 Use compose.yaml. Default WebUI port: 18790. Default authentication: admin/admin; change before any external exposure. REQUIRE_AUTH accepts True/False case-insensitively. Unraid persistent configuration: /mnt/cache/appdata/kodi-arr. Media mount is read-only.
@@ -17,7 +34,7 @@ Open http://YOUR-SERVER:18790. The first-run setup opens automatically if Kodi o
 1. Kodi connection: enter HTTP and WebSocket URLs, or use the host/port builder. Kodi's usual ports are 8080 and 9090; use published host ports for Docker. Enter Kodi's own credentials. Enable HTTP remote control and remote control from other systems in Kodi.
 2. Click Test connection to check the entered values without saving or starting maintenance.
 3. Arr instances: add one entry per Radarr, Sonarr or Lidarr instance. Choose the type and give it a unique name. Add path mappings from the paths reported by Arr to the exact paths stored by Kodi (including NFS/SMB paths even if Kodi substitutes them internally).
-4. Review timeout, debounce and global-clean options. Global cleaning is enabled for new installations; existing explicit settings are preserved. Before every clean, Kodi lists its relevant library sources and configured mapping roots. Save settings.
+4. Review timeout, debounce and global-clean options. Global cleaning is enabled for new installations; existing explicit settings are preserved. Before native cleaning, Kodi lists all relevant library sources and mapped roots. Individual episode reconciliation instead validates only its actual mapped source. Save settings.
 5. Use Test API beside each API key, Detect Root Folders if needed, then save and select Auto-Configure Webhook or Auto-Configure All Webhooks. Manual Arr Connect configuration is also supported. Use the kodi-arr Docker AUTH_USER/AUTH_PSWD values, not the Kodi credentials.
 6. For a new installation, uncheck the full-trigger option for import-only testing if necessary. Verify completion in History and the Kodi record, then enable the recommended triggers after validating cleanup and playback state.
 
@@ -31,7 +48,7 @@ Startup, worker status, one-minute idle heartbeats, settings saves, webhook requ
 
 In Settings, enter each Arr URL and API key (Arr Settings → General → Security), and a kodi-arr base URL reachable from Arr. Save settings. Test API verifies unsaved connection details; Detect Root Folders discovers media paths; complete their Kodi mappings and save again. Detect Existing Webhook checks for an exact URL or managed name match. Auto-Configure Webhook fetches the live schema, tests delivery and creates or updates the matching connection. Auto-Configure All Webhooks repeats this for each instance. Test Webhook uses the existing notification ID and saved fields, or tests the proposed configuration without saving if no matching webhook exists. Updating an existing webhook includes its ID before testing to avoid duplicate-name validation. Remove Webhook is available separately. Upstream HTTP errors include recognized, sanitized validation details; raw upstream responses and attempted credential values are not logged. Only matching Webhook implementations are changed; unrelated notification connections are untouched. Multiple matches block changes. Credentials are taken from Docker environment variables. API keys are stored in the protected config file. The default provisioning mode selects all supported recommended triggers; uncheck the full trigger option for import-only testing. The saved webhook is read back to verify the URL and trigger values, and any explicit disabled state is reported as a failure. Existing manual configuration remains supported.
 
-Upgrade deletion events register persistent pending notices without cleaning; playback state is captured by the existing refresh worker before its scan. Manual interaction events register attention notices without maintenance. Matching imports clear notices; uncorrelated notices remain until dismissed. Pending notices do not expire automatically.
+Upgrade deletion events register persistent pending notices without cleaning; upgrade and rename payloads preserve explicit previous/deleted paths, and playback state is captured before the scan. Manual interaction events register attention notices without maintenance. Matching imports clear notices; uncorrelated notices remain until dismissed. Pending notices do not expire automatically.
 
 ## Arr setup
 
@@ -141,15 +158,62 @@ Each Dashboard action has a **?** help button. Scan discovers new items; Clean r
 
 Queue displays pending, running, awaiting retry and unresolved failed jobs only. Completed, cancelled and failed jobs appear in paginated History, with creation/finish timestamps and last-attempt duration when recorded. Dismiss or Dismiss All Failed removes failures from the active queue without deleting history. Cancel removes queued/retrying jobs into History. Stop Retry requests a running job stop at a safe boundary, without interrupting Kodi or scheduling more retries. Clear Queue cancels all waiting jobs, dismisses unresolved failures and requests running work stop at a safe boundary. It preserves History and media; a running operation remains visible until it finishes or times out. Clear History permanently removes completed, cancelled and dismissed records only. History retention defaults to 30 days; select minutes, hours or days in Settings, or set 0 for indefinite retention. The existing JSON key history_retention_days accepts fractional days for compatibility. Retry All Failed requeues unresolved failures only, leaving dismissed records and active operations unchanged. Unresolved failures and active jobs are never pruned. Legacy completion timestamps and durations are unknown and are not fabricated; legacy completed jobs without timestamps are preserved until explicitly cleared. Existing SQLite records are migrated in place.
 
-The worker persists jobs in SQLite, merges pending jobs by directory, retries failures up to five attempts and serializes operations with an exclusive worker lock. It subscribes to Kodi notifications before issuing maintenance, normally requires start and finish events, and checks expected imported paths when supplied. Acknowledgment alone is not completion. Arr-triggered imports, upgrades and renames refresh the immediate parent directory listing through Kodi VFS (nonrecursive), verify the target and expected file directories, and scan only the affected media directory. If indexing is incomplete, the worker refreshes those listings and retries the same target; it never automatically falls back to a source-wide scan. Existing explicit manual library maintenance and audio clean behavior are unchanged. This mitigates stale Kodi directory-cache lookups; live validation is required. Upgrades scan before cleaning to avoid removing an old record before the replacement is found. Successful scans are checkpointed; a retry of an unchanged payload verifies the replacement and its visibility before resuming. A targeted Arr refresh with expected files skips unnecessary cleanup only when all indexed paths and replacements are positively visible via Kodi VFS. If targeted video clean notifications time out, source preflight and the same positive path checks may establish the targeted result without claiming notification-confirmed completion. Explicit cleans and global audio clean notification requirements remain unchanged. If scan cannot index a replacement, the job retries and eventually fails rather than cleaning first. Video clean is scoped to the supplied directory with the corresponding movies/tvshows content type; audio clean is global. Global cleaning defaults to enabled for new installations, but existing explicit false settings remain unchanged. Before any clean, Kodi must enumerate its relevant sources and successfully list a nonempty directory at every physical source and configured mapping root. Known virtual add-on and database sources are excluded only when discovered by Kodi; equivalent NFS, SMB and local paths with trailing slashes are deduplicated. Failed or empty listings block cleaning and trigger normal queue retries. Manual Dashboard actions retain confirmation; webhooks are unattended. Audio watched/listening state is not preserved; video playcount/resume restoration is best-effort for unambiguous IDs and needs live regression tests. No guarantee of full metadata preservation.
+The worker persists jobs in SQLite with additive migrations, per-job phases,
+snapshots, last errors, scan checkpoints, source-scoped event evidence and
+cancellation flags. Duplicate active webhook payloads are deduplicated. Distinct webhook payloads,
+event types and attempted jobs remain separate, so deletion evidence is never
+lost through merging. Compatible untouched manual scans may merge. HTTP RPC timeout is configurable
+(default 60 seconds); the operation timeout remains separate. Running-job
+heartbeats continue while waiting for Kodi.
+
+New imports scan only the mapped target, verify file visibility and indexing,
+and skip scanning only if the expected files are both visible and indexed.
+Upgrade/rename work snapshots old records, scans replacement files, verifies
+actual obsolete paths against their configured root and parent listings, and
+reconciles only explicit old paths or uniquely matched legacy replacements.
+An unavailable or empty listing, a changed identity, missing replacement or
+ambiguous evidence never authorizes removal. Video episode removals use
+individual Kodi library IDs and verify the result. Movie removal via
+RemoveMovie is deliberately avoided on Omega because it can cascade to other
+video assets which its JSON-RPC schema cannot reliably enumerate. When enabled,
+Radarr uses a targeted native movie clean with full video source preflight
+instead; cross-folder movie moves require manual review. Whole series
+deletions reconcile known episodes and require review of the series container
+because it may have multiple linked paths.
+
+Music cleanup is global in Kodi. Stale tracks are deferred for 60 seconds,
+pending music scans take precedence, and subsequent jobs verify whether a
+previous cleanup already removed their obsolete records. Global cleanup is
+only performed when enabled and all relevant roots pass preflight. Album
+deletion is matched by MusicBrainz album ID, not artist name alone. Missing
+identity or path evidence requires review. Legacy deletion jobs without
+explicit evidence also require review.
+
+Playback restoration uses matching movie identifiers, Kodi show ID plus
+season/episode, or MusicBrainz track and album IDs. Populated replacement
+playback state is not overwritten, and writes are read back. Kodi has no
+atomic compare-and-set for cross-client state, so concurrent playback remains
+a limitation. Metadata and artwork are not guaranteed to be preserved.
+When native cleaning is submitted but completion is uncertain, queue
+processing pauses until the operator confirms Kodi has actually finished.
+Clear Queue and Clear History do not implicitly acknowledge this uncertainty.
 
 ## Limits
 
-Webhook payloads vary by version. Unsupported events or unmapped paths return explicit errors. A source without an expected file path can only be checked for operation completion. The lock coordinates this container only; disable independent Arr maintenance and route scheduled maintenance through the API after validation. External clean activity is not fully observable from Kodi scanning booleans, and notifications do not carry request correlation IDs. Do not run concurrent external maintenance. Missing notifications cause retries/failure unless the targeted video refresh result can be independently verified as described above; this does not establish that Kodi completed a clean. Scanning booleans cannot prove clean inactivity. Kodi-specific path encoding and disc images require live tests. Source preflight is conservative: intentionally empty roots also block cleaning. A successful root listing cannot prove that every nested mount or file is accessible, or prevent a source outage after the check. Keep backups and validate against your Kodi version before production use.
+Live integration validation on Kodi Headless Omega is required before
+promoting this candidate. Kodi JSON-RPC does not provide operation
+correlation IDs or a reliable clean-idle boolean. Native cleanup may touch
+database paths beyond its initial target. Kodi source preflight cannot
+guarantee all nested paths remain available during a native clean. Kodi's
+record APIs are paginated and restricted to the applicable media family
+where possible, but still enumerate that family when exact-path filters are
+not available. Multi-version movies, whole-series containers, missing
+MusicBrainz IDs, unsupported paths, and ambiguous moves may require human
+review. The candidate does not silently fall back to a broader operation.
 
 ## API
 
-All endpoints require configured Basic Auth unless disabled. Webhooks accept JSON. Administrative POST/PUT requests require X-Kodi-Arr: 1. GET /api/status, /api/queue, /api/history?page=1, /api/logs, /api/settings; PUT /api/settings; POST /api/test, /api/retry/ID, /api/jobs/dismiss/ID, /api/jobs/dismiss-all, /api/jobs/cancel/ID, /api/jobs/clear, /api/history/clear, /api/video/scan, /api/video/clean, /api/video/refresh (also audio). Maintenance requests accept optional directory. Omitting it queues full-library maintenance.
+All endpoints require configured Basic Auth unless disabled. Webhooks accept JSON. Administrative POST/PUT requests require X-Kodi-Arr: 1. GET /api/status, /api/queue, /api/history?page=1, /api/logs, /api/settings; PUT /api/settings; POST /api/test, /api/retry/ID, /api/jobs/dismiss/ID, /api/jobs/dismiss-all, /api/jobs/cancel/ID, /api/jobs/clear, /api/jobs/acknowledge-clean/ID (requires confirmed=true), /api/history/clear, /api/video/scan, /api/video/clean, /api/video/refresh (also audio). Maintenance requests accept optional directory. Omitting it queues full-library maintenance.
 
 ## Publishing
 
@@ -247,6 +311,8 @@ The banner and application icon incorporate original upstream Kodi, Radarr, Sona
 The container defaults to `UMASK=002`, applied before creating configuration and log directories and inherited by the Kodi-arr process. New directories created with ordinary permissions are `775`; regular files created with ordinary permissions are `664`. Explicit security permissions (such as `600` for saved settings) remain unchanged. Override the mask through the `UMASK` environment variable (quote the octal value in Compose). Existing permissions, Docker-created mount roots and permissions imposed by the host filesystem are not changed by the umask.
 
 ## Changelog
+
+- Reconciliation candidate: preserve explicit old-file evidence; source-isolated jobs, phase checkpoints, positive path verification, individual episode removal, conservative native movie/music fallback, playback readback, independent heartbeat, native-clean uncertainty barrier, preview mode and candidate image publishing.
 
 - Add Clear Queue, individual cancellation and stop-retry controls with persisted cancellation history; checkpoint verified upgrade scans, skip provably unnecessary cleaning, verify targeted video refresh results after missing clean notifications, and log specific missing notification phases.
 

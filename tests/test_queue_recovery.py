@@ -71,72 +71,44 @@ class QueueRecoveryTests(unittest.TestCase):
     def cfg(self,family):
         return {**DEFAULT,"sources":{"queue-recovery-test":{"type":family,"mappings":{"/data":"nfs://host/media/"}}}}
 
-    def fake(self):
+    def fake(self, family="sonarr"):
         k=Mock()
-        k.records.return_value=[{"file":self.file}]
+        kind={"radarr":"movieid","sonarr":"episodeid","lidarr":"songid"}[family]
+        k.records.return_value=[{"file":self.file,"id_key":kind,kind:2,"tvshowid":7,"season":1,"episode":1,"uniqueid":{"tmdb":"42"},"musicbrainztrackid":"t","musicbrainzalbumid":"a"}]
         k.rpc.return_value={"files":[{"file":self.file,"filetype":"file"}]}
         return k
 
     def test_noop_refresh_skips_clean_for_all_families(self):
         for family,library in (("radarr","VideoLibrary"),("sonarr","VideoLibrary"),("lidarr","AudioLibrary")):
             with self.subTest(family=family):
-                k=self.fake()
+                k=self.fake(family)
                 job=self.row(self.create("running"))
                 job["library"]=library
                 with patch("app.Kodi",return_value=k),patch("app.scan_and_verify") as scan:
                     detail=process(job,self.cfg(family))
                 scan.assert_called_once()
-                self.assertIn("clean unnecessary",detail)
+                self.assertIn("Preview",detail)
                 k.operate.assert_not_called()
                 self.assertEqual(self.row(job["id"])["scan_done"],1)
 
-    def test_retry_resumes_and_verifies_clean_result(self):
+    def test_retry_reuses_verified_scan_without_native_clean(self):
         k=self.fake()
         job=self.row(self.create("running",2))
         job["scan_done"]=1
-        k.operate.side_effect=MissingCompletion("missing clean notifications")
-        with patch("app.Kodi",return_value=k),patch("app.refresh_scan_directory") as refresh,patch("app.scan_and_verify") as scan,patch("app.indexed_paths_verified",side_effect=[False,True]):
+        with patch("app.Kodi",return_value=k),patch("app.refresh_scan_directory") as refresh,patch("app.scan_and_verify") as scan:
             detail=process(job,self.cfg("sonarr"))
         scan.assert_not_called()
         refresh.assert_called_once()
-        k.operate.assert_called_once_with("VideoLibrary","Clean",self.directory,"tvshows")
-        k.verify_clean_sources.assert_called_once_with("VideoLibrary")
-        self.assertIn("notifications incomplete",detail)
-        k.restore.assert_called_once()
+        k.operate.assert_not_called()
+        self.assertIn("Preview",detail)
 
-    def test_missing_clean_notifications_unverified_still_fail(self):
-        k=self.fake()
-        job=self.row(self.create("running"))
-        k.operate.side_effect=MissingCompletion("missing clean notifications")
-        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.indexed_paths_verified",return_value=False):
-            with self.assertRaises(MissingCompletion):
-                process(job,self.cfg("sonarr"))
-        k.restore.assert_not_called()
-
-    def test_global_audio_clean_timeout_not_verified_by_single_folder(self):
-        k=self.fake()
-        job=self.row(self.create("running"))
-        job["library"]="AudioLibrary"
-        k.operate.side_effect=MissingCompletion("missing clean notifications")
-        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.indexed_paths_verified",side_effect=[False,True]) as verified:
-            with self.assertRaises(MissingCompletion):
-                process(job,self.cfg("lidarr"))
-        self.assertEqual(verified.call_count,1)
-
-    def test_path_verification_rejects_stale_or_unavailable(self):
-        k=self.fake()
-        self.assertTrue(indexed_paths_verified(k,"VideoLibrary",self.directory,[self.file]))
-        k.records.return_value=[{"file":self.file},{"file":self.directory+"obsolete.mkv"}]
-        self.assertFalse(indexed_paths_verified(k,"VideoLibrary",self.directory,[self.file]))
-        k.rpc.side_effect=RuntimeError("NFS unavailable")
-        self.assertFalse(indexed_paths_verified(k,"VideoLibrary",self.directory,[self.file]))
-
-    def test_new_event_invalidates_scan_checkpoint(self):
+    def test_new_event_does_not_replace_checkpointed_job(self):
         id=self.create("queued",2)
         with db() as c:
             c.execute("UPDATE jobs SET scan_done=1 WHERE id=?",(id,))
-        self.assertEqual(enqueue("queue-recovery-test","VideoLibrary","refresh",self.directory,[self.file],10),id)
-        self.assertEqual(self.row(id)["scan_done"],0)
+        other=enqueue("queue-recovery-test","VideoLibrary","refresh",self.directory,[self.file],10)
+        self.assertNotEqual(other,id)
+        self.assertEqual(self.row(id)["scan_done"],1)
 
     def test_stop_before_clean(self):
         k=self.fake()
@@ -148,3 +120,136 @@ class QueueRecoveryTests(unittest.TestCase):
             with self.assertRaises(JobCancelled):
                 process(job,self.cfg("sonarr"))
         k.operate.assert_not_called()
+
+    def test_preview_blocks_removal_and_playback_writes(self):
+        from app import NeedsAttention
+        k=self.fake()
+        job=self.row(self.create("running"))
+        old={**k.records.return_value[0],"episodeid":1,"file":self.directory+"old.mkv"}
+        job["intent"]=json.dumps({"old":[old["file"]]})
+        k.records.return_value.append(old)
+        with patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False):
+            with self.assertRaisesRegex(NeedsAttention,"Preview"):
+                process(job,self.cfg("sonarr"))
+        k.operate.assert_not_called()
+        k.rpc.assert_not_called()
+
+    def test_apply_removes_only_exact_episode_and_verifies(self):
+        k=self.fake()
+        new=k.records.return_value[0]
+        old={**new,"episodeid":1,"file":self.directory+"old.mkv"}
+        other={**new,"episodeid":3,"episode":2,"file":self.directory+"other.mkv"}
+        job=self.row(self.create("running"))
+        job["intent"]=json.dumps({"old":[old["file"]]})
+        k.records.side_effect=[[old,other],[old,new,other],[new,other]]
+        k.rpc.return_value="OK"
+        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",side_effect=lambda k,p,r:p==self.file),patch("app.restore_verified") as restore,patch("app.get_current",side_effect=lambda k,l,r:r):
+            result=process(job,self.cfg("sonarr"))
+        self.assertIn("1 obsolete",result)
+        k.rpc.assert_called_once_with("VideoLibrary.RemoveEpisode",{"episodeid":1})
+        restore.assert_called_once()
+        k.operate.assert_not_called()
+
+    def test_stale_episode_without_matching_replacement_is_not_removed(self):
+        from app import NeedsAttention
+        k=self.fake()
+        new=k.records.return_value[0]
+        old={**new,"episodeid":1,"episode":3,"file":self.directory+"old.mkv"}
+        job=self.row(self.create("running"))
+        job["intent"]=json.dumps({"old":[old["file"]]})
+        k.records.return_value=[new,old]
+        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False):
+            with self.assertRaisesRegex(NeedsAttention,"match obsolete"):
+                process(job,self.cfg("sonarr"))
+        k.rpc.assert_not_called()
+
+    def test_unavailable_storage_never_proves_absence(self):
+        from app import file_presence
+        k=Mock()
+        k.rpc.return_value={"files":[]}
+        with self.assertRaisesRegex(RuntimeError,"Cannot prove"):
+            file_presence(k,self.file,["nfs://host/media/"])
+        k.rpc.return_value={"files":[{"file":"nfs://host/media/Other/","filetype":"directory"}]}
+        self.assertFalse(file_presence(k,self.file,["nfs://host/media/"]))
+
+    def test_native_clean_barrier_survives_clear_history_and_queue(self):
+        id=self.create("failed")
+        with db() as c:
+            c.execute("UPDATE jobs SET phase='native_clean' WHERE id=?",(id,))
+        self.post("/api/jobs/dismiss/"+str(id))
+        self.post("/api/history/clear")
+        self.assertEqual(self.row(id)["phase"],"native_clean")
+        self.assertIn(id,[r["id"] for r in self.client.get("/api/status",auth=self.auth).json["barrier"]])
+        self.assertEqual(self.post(f"/api/jobs/acknowledge-clean/{id}").status_code,400)
+        r=self.client.post(f"/api/jobs/acknowledge-clean/{id}",auth=self.auth,headers=self.headers,json={"confirmed":True})
+        self.assertTrue(r.json["acknowledged"])
+
+    def test_actual_arr_payloads_preserve_old_paths(self):
+        from app import normalize,event_intent
+        for family,entity,key in (("radarr","movie","movieFile"),("sonarr","series","episodeFile"),("lidarr","artist","trackFile")):
+            source={"type":family,"mappings":{"/data":"nfs://host/media/"}}
+            payload={"eventType":"Download",entity:{"path":"/data/Title"},key:{"path":"/data/Title/new.mkv"},"isUpgrade":True,"deletedFiles":[{"path":"/data/Title/old.mkv"}]}
+            job=normalize(payload,source)[0]
+            intent=event_intent(payload,source,job[2],job[1])
+            self.assertEqual(intent["old"],["nfs://host/media/Title/old.mkv"])
+
+    def test_audio_cleanup_is_deferred_and_not_sent_in_preview(self):
+        from app import DeferredAudio
+        k=self.fake("lidarr")
+        new=k.records.return_value[0]
+        old={**new,"songid":1,"file":self.directory+"old.flac"}
+        job=self.row(self.create("running"))
+        job["library"]="AudioLibrary"
+        job["intent"]=json.dumps({"old":[old["file"]]})
+        k.records.return_value=[old,new]
+        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"):
+            with self.assertRaises(DeferredAudio):
+                process(job,self.cfg("lidarr"))
+        self.assertEqual(self.row(job["id"])["phase"],"audio_pending")
+        k.operate.assert_not_called()
+
+    def test_encoded_and_literal_media_filenames(self):
+        from app import safe_media_path
+        self.assertTrue(safe_media_path("nfs://host/media/EP #2/song.flac"))
+        self.assertFalse(safe_media_path("nfs://host/media/%2e%2e/song.flac"))
+        self.assertFalse(safe_media_path("nfs://host/media/old%2fnew/song.flac"))
+
+    def test_movie_fallback_is_scoped_and_explicit(self):
+        k=self.fake("radarr")
+        new=k.records.return_value[0]
+        old={**new,"movieid":1,"file":self.directory+"old.mkv"}
+        job=self.row(self.create("running"))
+        job["intent"]=json.dumps({"old":[old["file"]]})
+        k.records.side_effect=[[old],[old,new],[new]]
+        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"):
+            self.assertIn("1 obsolete",process(job,self.cfg("radarr")))
+        self.assertEqual(k.operate.call_args.args,("VideoLibrary","Clean",self.directory,"movies"))
+        self.assertIn("on_submit",k.operate.call_args.kwargs)
+        k.rpc.assert_not_called()
+
+    def test_playback_readback_and_newer_state_protection(self):
+        from app import restore_verified
+        k=self.fake()
+        new=k.records.return_value[0]
+        old={**new,"episodeid":1,"file":self.directory+"old.mkv","playcount":2,"lastplayed":"2026-12-01 10:00:00","resume":{"position":30,"total":100}}
+        written={**new,"playcount":2,"lastplayed":old["lastplayed"],"resume":old["resume"]}
+        k.rpc.return_value="OK"
+        with patch("app.get_current",side_effect=[new,written]):
+            restore_verified(k,"VideoLibrary",[old],[new],[self.file])
+        k.rpc.assert_called_once()
+        self.assertEqual(k.rpc.call_args.args[0],"VideoLibrary.SetEpisodeDetails")
+        k.rpc.reset_mock()
+        with patch("app.get_current",return_value={**new,"lastplayed":"2026-12-17 18:00:00"}):
+            restore_verified(k,"VideoLibrary",[old],[new],[self.file])
+        k.rpc.assert_not_called()
+
+    def test_pagination_incomplete_cannot_authorize_removal(self):
+        from app import Kodi
+        k=Kodi(DEFAULT)
+        k.family="sonarr"
+        k.rpc=Mock(return_value={"episodes":[],"limits":{"total":5,"start":0,"end":0}})
+        try:
+            with self.assertRaisesRegex(RuntimeError,"no progress"):
+                k.records("VideoLibrary",self.directory)
+        finally:
+            k.close()
