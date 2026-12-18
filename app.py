@@ -711,6 +711,33 @@ def restore_verified(k,library,old,new,expected):
                 elif actual!=value:
                     raise NeedsAttention("Playback state verification failed: "+key)
 
+def verify_preservation_before_removal(k,library,candidates,snapshot,new,expected):
+    """Fail closed when playback evidence cannot be transferred safely."""
+    fields=("playcount","lastplayed","resume","userrating")
+    for row in candidates:
+        current=get_current(k,library,row)
+        prior=next((r for r in snapshot if r["id_key"]==row["id_key"] and r[r["id_key"]]==row[row["id_key"]]),None)
+        if not prior or media_identity(current)!=media_identity(row) or any(current.get(f)!=prior.get(f) for f in fields):
+            raise NeedsAttention("Original record or playback state changed after snapshot")
+        has_state=bool(current.get("playcount") or current.get("lastplayed") or current.get("userrating") or (current.get("resume") or {}).get("position"))
+        if not has_state:
+            continue
+        ident=media_identity(current)
+        targets=[r for r in new if path_key(r["file"]) in {path_key(p) for p in expected} and ident is not None and media_identity(r)==ident]
+        if len(targets)!=1:
+            raise NeedsAttention("Cannot prove playback preservation for obsolete record")
+        replacement=get_current(k,library,targets[0])
+        if current.get("userrating") and not replacement.get("userrating"):
+            raise NeedsAttention("Replacement user rating has not been preserved")
+        # Respect new playback activity; without a demonstrably newer timestamp
+        # require old playback state to be present before deleting the record.
+        if (replacement.get("lastplayed") or "")>(current.get("lastplayed") or ""):
+            continue
+        if (replacement.get("playcount") or 0)<(current.get("playcount") or 0) or (current.get("lastplayed") and replacement.get("lastplayed")!=current.get("lastplayed")):
+            raise NeedsAttention("Replacement play history has not been preserved")
+        if abs((replacement.get("resume") or {}).get("position",0)-(current.get("resume") or {}).get("position",0))>1:
+            raise NeedsAttention("Replacement resume position has not been preserved")
+
 def planned_removals(k,library,job,intent,old,new,expected,roots):
     expected_keys={path_key(p) for p in expected}
     old_keys={path_key(p) for p in intent.get("old",[])}
@@ -810,6 +837,7 @@ def process(job,cfg):
         if kind=="refresh" and not RECONCILE_PREVIEW:
             phase(job["id"],"restore","Verifying playback preservation")
             restore_verified(k,library,old,new,expected)
+            verify_preservation_before_removal(k,library,candidates,old,new,expected)
         if candidates and library=="AudioLibrary":
             if not cfg["allow_global_clean"]:
                 raise NeedsAttention("Music cleanup requires explicitly enabled global cleaning")
@@ -819,7 +847,7 @@ def process(job,cfg):
             # Delay until queued music scans have been checkpointed. Each
             # subsequent cleanup checks actual results and skips if already done.
             with db() as c:
-                pending=c.execute("SELECT 1 FROM jobs WHERE id!=? AND library='AudioLibrary' AND state IN ('queued','failed') AND dismissed IS NULL AND kind IN ('scan','refresh') AND scan_done=0 LIMIT 1",(job["id"],)).fetchone()
+                pending=c.execute("SELECT 1 FROM jobs WHERE id!=? AND library='AudioLibrary' AND state IN ('queued','failed') AND dismissed IS NULL AND ((kind='scan' AND scan_done=0) OR (kind='refresh' AND phase!='audio_pending')) LIMIT 1",(job["id"],)).fetchone()
             if pending:
                 phase(job["id"],"audio_pending","Waiting for pending music imports",due=time.time()+60)
                 raise DeferredAudio()

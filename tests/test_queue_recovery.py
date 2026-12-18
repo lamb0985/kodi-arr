@@ -202,7 +202,7 @@ class QueueRecoveryTests(unittest.TestCase):
         job["library"]="AudioLibrary"
         job["intent"]=json.dumps({"old":[old["file"]]})
         k.records.return_value=[old,new]
-        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"):
+        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
             with self.assertRaises(DeferredAudio):
                 process(job,self.cfg("lidarr"))
         self.assertEqual(self.row(job["id"])["phase"],"audio_pending")
@@ -221,7 +221,7 @@ class QueueRecoveryTests(unittest.TestCase):
         job=self.row(self.create("running"))
         job["intent"]=json.dumps({"old":[old["file"]]})
         k.records.side_effect=[[old],[old,new],[new]]
-        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"):
+        with patch("app.RECONCILE_PREVIEW",False),patch("app.Kodi",return_value=k),patch("app.scan_and_verify"),patch("app.file_presence",return_value=False),patch("app.restore_verified"),patch("app.get_current",side_effect=lambda k,l,r:r):
             self.assertIn("1 obsolete",process(job,self.cfg("radarr")))
         self.assertEqual(k.operate.call_args.args,("VideoLibrary","Clean",self.directory,"movies"))
         self.assertIn("on_submit",k.operate.call_args.kwargs)
@@ -253,3 +253,12 @@ class QueueRecoveryTests(unittest.TestCase):
                 k.records("VideoLibrary",self.directory)
         finally:
             k.close()
+
+    def test_unrestored_playback_blocks_removal(self):
+        from app import verify_preservation_before_removal, NeedsAttention
+        k=self.fake()
+        replacement=k.records.return_value[0]
+        old={**replacement,"episodeid":1,"file":self.directory+"old.mkv","playcount":2}
+        with patch("app.get_current",side_effect=[old,replacement]):
+            with self.assertRaisesRegex(NeedsAttention,"play history"):
+                verify_preservation_before_removal(k,"VideoLibrary",[old],[old],[replacement],[self.file])
