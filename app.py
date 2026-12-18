@@ -59,6 +59,11 @@ def init():
         c.execute("UPDATE jobs SET snapshot_saved=1 WHERE snapshot!='[]' AND snapshot_saved=0")
         c.execute("CREATE INDEX IF NOT EXISTS jobs_state_id ON jobs(state,id)")
         c.execute("""CREATE TABLE IF NOT EXISTS notices (source TEXT NOT NULL, media TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(source,media,kind))""")
+        notice_columns={r["name"] for r in c.execute("PRAGMA table_info(notices)")}
+        for name in ("scope","pending_jobs"):
+            if name not in notice_columns:
+                default="{}" if name=="scope" else "[]"
+                c.execute("ALTER TABLE notices ADD COLUMN "+name+" TEXT NOT NULL DEFAULT '"+default+"'")
 
 @app.before_request
 def authenticate():
@@ -84,10 +89,144 @@ def media_key(payload, source):
     path = entity.get("folderPath") or entity.get("path")
     return path.rstrip("/") if isinstance(path,str) and path else ""
 
-def notice(source, key, kind, detail):
+def notice_scope(payload,source):
+    """Use Arr identities rather than an entire series/artist as a key."""
+    family=source["type"]
+    base=media_key(payload,source)
+    def ids(key,plural):
+        objects=[payload.get(key),*(payload.get(plural) or [])] if isinstance(payload.get(plural),list) else [payload.get(key)]
+        values={str(x["id"]) for x in objects if isinstance(x,dict) and x.get("id")}
+        for field in (key+"File",key+"Files"):
+            obj=payload.get(field)
+            for entry in (obj if isinstance(obj,list) else [obj]):
+                if isinstance(entry,dict) and isinstance(entry.get(key+"Ids"),list):
+                    values.update(str(v) for v in entry[key+"Ids"] if isinstance(v,(int,str)) and v)
+        return sorted(values)
+    album=payload.get("album") or {}
+    album_ids=set(ids("album","albums"))
+    if isinstance(album,dict) and album.get("mbId"):
+        album_ids.add("mb:"+str(album["mbId"]).lower())
+    for item in (payload["albums"] if isinstance(payload.get("albums"),list) else []):
+        if isinstance(item,dict) and item.get("mbId"):
+            album_ids.add("mb:"+str(item["mbId"]).lower())
+    try:
+        old=event_intent(payload,source,"","")["old"]
+    except (ValueError,KeyError,TypeError,AttributeError):
+        old=[]
+    return {"family":family,"base":base,"download":str(payload.get("downloadId") or "").lower(),
+            "episodes":ids("episode","episodes"),"albums":sorted(album_ids),"tracks":ids("track","tracks"),
+            "old":sorted(path_key(x) for x in old)}
+
+def scope_matches(kind,notice_scope_value,import_scope):
+    a,b=notice_scope_value,import_scope
+    if not a or not b or a.get("family")!=b.get("family"):
+        return False
+    if a.get("base") and b.get("base") and a["base"]!=b["base"]:
+        return False
+    if kind=="attention":
+        return bool(a.get("download") and a["download"]==b.get("download"))
+    if kind!="upgrade":
+        return False
+    if a.get("old") and b.get("old"):
+        return set(a["old"]).issubset(b["old"])
+    family=a["family"]
+    if family=="radarr":
+        return bool(a.get("base") and a["base"]==b.get("base"))
+    if family=="sonarr":
+        return bool(a.get("episodes") and set(a["episodes"]).issubset(b.get("episodes",[])))
+    if family=="lidarr":
+        # Prefer exact track IDs when present; an album ID alone cannot
+        # establish that an individual pending track has been replaced.
+        if a.get("tracks"):
+            return set(a["tracks"]).issubset(b.get("tracks",[]))
+        for prefix in ("mb:",""):
+            left={x for x in a.get("albums",[]) if x.startswith("mb:")==bool(prefix)}
+            right={x for x in b.get("albums",[]) if x.startswith("mb:")==bool(prefix)}
+            if left and right:
+                return left.issubset(right)
+        return False
+    return False
+
+def notice(source,key,kind,detail,scope=None):
+    scope=scope or {}
+    if scope:
+        # A single series or artist can have multiple independent issues.
+        # Keep the base readable but distinguish actual event identities.
+        identity={k:v for k,v in scope.items() if v}
+        key=(key or "unknown")+" #"+hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:16]
     with db() as c:
-        c.execute("INSERT INTO notices(source,media,kind,detail,created) VALUES(?,?,?,?,?) ON CONFLICT(source,media,kind) DO UPDATE SET detail=excluded.detail,created=excluded.created",
-                  (source,key,kind,detail,time.time()))
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("""INSERT INTO notices(source,media,kind,detail,created,scope,pending_jobs)
+                     VALUES(?,?,?,?,?,?, '[]') ON CONFLICT(source,media,kind)
+                     DO UPDATE SET detail=excluded.detail,created=excluded.created,scope=excluded.scope,pending_jobs='[]'""",
+                  (source,key,kind,detail,time.time(),json.dumps(scope,sort_keys=True)))
+        # Upgrade deletion notifications can arrive after the import webhook.
+        # Bind to already queued/running jobs only on matching event evidence.
+        if scope and kind in ("upgrade","attention"):
+            groups={}
+            for row in c.execute("SELECT id,event_key,intent,state,kind,created FROM jobs WHERE source=? AND event_key!='' AND state IN ('queued','running','failed')",(source,)):
+                intent=json.loads(row["intent"])
+                if (kind!="upgrade" or row["kind"]=="refresh") and scope_matches(kind,scope,intent.get("notice_scope",{})):
+                    groups.setdefault(row["event_key"],[]).append([row["id"],row["created"]])
+            if len(groups)==1:
+                c.execute("UPDATE notices SET pending_jobs=? WHERE source=? AND media=? AND kind=?",
+                          (json.dumps(next(iter(groups.values()))),source,key,kind))
+
+def link_import_notices(c,source,scope,ids):
+    if not ids:
+        return
+    jobs=[c.execute("SELECT id,created,kind FROM jobs WHERE id=?",(i,)).fetchone() for i in sorted(set(ids))]
+    if any(j is None for j in jobs):
+        raise RuntimeError("Cannot link notice to missing job")
+    for row in c.execute("SELECT * FROM notices WHERE source=? AND kind IN ('upgrade','attention')",(source,)).fetchall():
+        if row["kind"]=="upgrade" and any(j["kind"]!="refresh" for j in jobs):
+            continue
+        prior=json.loads(row["scope"])
+        if scope_matches(row["kind"],prior,scope) or (
+            not prior and row["kind"]=="attention" and scope.get("download") and row["media"].lower()==scope["download"]):
+            c.execute("UPDATE notices SET pending_jobs=? WHERE source=? AND media=? AND kind=? AND created=?",
+                      (json.dumps([[j["id"],j["created"]] for j in jobs]),source,row["media"],row["kind"],row["created"]))
+
+def resolve_linked_notices(c,job):
+    removed=0
+    token=[job["id"],job["created"]]
+    for row in c.execute("SELECT * FROM notices WHERE source=? AND pending_jobs!='[]'",(job["source"],)).fetchall():
+        ids=json.loads(row["pending_jobs"])
+        if token not in ids:
+            continue
+        remaining=[x for x in ids if x!=token]
+        key=(row["source"],row["media"],row["kind"],row["created"])
+        if remaining:
+            c.execute("UPDATE notices SET pending_jobs=? WHERE source=? AND media=? AND kind=? AND created=?",
+                      (json.dumps(remaining),*key))
+        else:
+            removed+=c.execute("DELETE FROM notices WHERE source=? AND media=? AND kind=? AND created=?",key).rowcount
+    return removed
+
+def resolve_legacy_notices(c,cfg,source=None):
+    """Older notices have only a source and directory, not an episode/album ID.
+    Only clear a directory-level upgrade after one matching verified refresh
+    and no other unresolved jobs in that exact directory.
+    """
+    query="SELECT * FROM notices WHERE scope='{}' AND pending_jobs='[]' AND kind='upgrade'"
+    rows=c.execute(query+(" AND source=?" if source else ""), (source,) if source else ()).fetchall()
+    removed=0
+    for n in rows:
+        s=cfg["sources"].get(n["source"])
+        if not s:
+            continue
+        try:
+            target=path_key(translate(n["media"],s))
+        except (ValueError,TypeError,KeyError):
+            continue
+        matches=[j for j in c.execute("SELECT * FROM jobs WHERE source=? AND kind IN ('scan','refresh','clean')",(n["source"],)) if path_key(j["directory"])==target]
+        if any(j["state"] in ("queued","running","failed") and j["dismissed"] is None for j in matches):
+            continue
+        done=[j for j in matches if j["state"]=="completed" and j["kind"]=="refresh" and j["scan_done"] and j["phase"]=="done" and j["finished"] is not None and j["created"]>=n["created"] and json.loads(j["expected"])]
+        if len(done)==1:
+            removed+=c.execute("DELETE FROM notices WHERE source=? AND media=? AND kind=? AND created=?",
+                               (n["source"],n["media"],n["kind"],n["created"])).rowcount
+    return removed
 
 def translate(path, source):
     if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
@@ -215,27 +354,31 @@ def event_intent(payload, source, directory, kind):
             "old":sorted(set(old)),"whole":event in ("moviedelete","seriesdelete","artistdelete") and deleted is True,
             "album_delete":event=="albumdelete" and deleted is True}
 
-def enqueue(source, library, kind, directory, expected, delay, intent=None, event_key=""):
-    now = time.time()
+def enqueue(source,library,kind,directory,expected,delay,intent=None,event_key=""):
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        intent=intent or {}
-        if event_key:
-            duplicate=c.execute("SELECT id FROM jobs WHERE source=? AND event_key=? AND directory=? AND state IN ('queued','running')",(source,event_key,directory)).fetchone()
-            if duplicate:
-                return duplicate["id"]
-        # Merge only compatible untouched imports from the same instance and
-        # entity. Never union a delete with an import or overwrite old evidence.
-        existing=None
-        if kind=="scan" and not event_key:
-            existing=c.execute("SELECT * FROM jobs WHERE state='queued' AND attempts=0 AND source=? AND library=? AND directory=? AND kind='scan' AND intent=?",
-                             (source,library,directory,json.dumps(intent,sort_keys=True))).fetchone()
-        if existing:
-            files=sorted(set(json.loads(existing["expected"])+expected))
-            c.execute("UPDATE jobs SET expected=?,due=? WHERE id=?",(json.dumps(files),now+delay,existing["id"]))
-            return existing["id"]
-        return c.execute("INSERT INTO jobs(source,library,kind,directory,expected,due,created,intent,event_key) VALUES(?,?,?,?,?,?,?,?,?)",
-                         (source,library,kind,directory,json.dumps(expected),now+delay,now,json.dumps(intent,sort_keys=True),event_key)).lastrowid
+        return enqueue_in(c,source,library,kind,directory,expected,delay,intent,event_key)
+
+def enqueue_in(c,source,library,kind,directory,expected,delay,intent=None,event_key=""):
+    now=time.time()
+    intent=intent or {}
+    if event_key:
+        duplicate=c.execute("SELECT id FROM jobs WHERE source=? AND event_key=? AND directory=? AND state IN ('queued','running')",(source,event_key,directory)).fetchone()
+        if duplicate:
+            return duplicate["id"]
+    # Merge only compatible untouched imports from the same instance and
+    # entity. Never union a delete with an import or overwrite old evidence.
+    existing=None
+    if kind=="scan" and not event_key:
+        existing=c.execute("SELECT * FROM jobs WHERE state='queued' AND attempts=0 AND source=? AND library=? AND directory=? AND kind='scan' AND intent=?",
+                         (source,library,directory,json.dumps(intent,sort_keys=True))).fetchone()
+    if existing:
+        files=sorted(set(json.loads(existing["expected"])+expected))
+        c.execute("UPDATE jobs SET expected=?,due=? WHERE id=?",(json.dumps(files),now+delay,existing["id"]))
+        return existing["id"]
+    return c.execute("INSERT INTO jobs(source,library,kind,directory,expected,due,created,intent,event_key) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (source,library,kind,directory,json.dumps(expected),now+delay,now,json.dumps(intent,sort_keys=True),event_key)).lastrowid
+
 
 @app.post("/webhook/<source>")
 def webhook(source):
@@ -249,16 +392,17 @@ def webhook(source):
     event = str(data.get("eventType","")).lower()
     reason = str(data.get("deleteReason",data.get("reason",""))).lower()
     key = media_key(data,s)
+    scope=notice_scope(data,s)
     if event in ("retag","trackretag"):
-        notice(source,key or "unknown","retag","Track retag received; Kodi path scan does not guarantee metadata refresh")
+        notice(source,key or "unknown","retag","Track retag received; Kodi path scan does not guarantee metadata refresh",scope)
         return jsonify(accepted=True,jobs=[]),200
     if event in ("manualinteractionrequired","manualinteraction"):
         detail = str(data.get("message") or data.get("reason") or "Arr requires manual intervention")[:1000]
-        notice(source,key or str(data.get("downloadId") or "unknown"),"attention",detail)
+        notice(source,key or str(data.get("downloadId") or "unknown"),"attention",detail,scope)
         log.warning("Manual interaction required: source=%s",source)
         return jsonify(accepted=True,jobs=[]),200
     if event.endswith("delete") and (reason == "upgrade" or data.get("isUpgrade") is True):
-        notice(source,key or "unknown","upgrade","Awaiting replacement import; no cleaning queued")
+        notice(source,key or "unknown","upgrade","Awaiting replacement import; no cleaning queued",scope)
         log.info("Upgrade deletion deferred: source=%s",source)
         return jsonify(accepted=True,jobs=[]),200
     try:
@@ -272,12 +416,14 @@ def webhook(source):
                 raise ValueError("Unsafe media path")
             plans.append((job,intent))
         key_hash=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-        ids=[enqueue(source,*job,cfg["debounce"],intent,key_hash) for job,intent in plans]
+        importing=event in ("download","importcomplete","albumdownload","releaseimport")
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            ids=[enqueue_in(c,source,*job,cfg["debounce"],{**intent,**({"notice_scope":scope} if importing else {})},key_hash) for job,intent in plans]
+            if importing:
+                link_import_notices(c,source,scope,ids)
     except (ValueError, KeyError, TypeError) as e:
         return jsonify(error=str(e)), 422
-    if ids and key and event in ("download","importcomplete","albumdownload","releaseimport"):
-        with db() as c:
-            c.execute("DELETE FROM notices WHERE source=? AND media=?",(source,key))
     log.info("Webhook %s %s queued=%s", source, data.get("eventType"), ids)
     return jsonify(accepted=True, jobs=ids), 202 if ids else 200
 
@@ -1038,6 +1184,28 @@ def running_heartbeat():
         except Exception:
             log.exception("Heartbeat error")
 
+def complete_job(job,detail,duration,cfg):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        count=c.execute("UPDATE jobs SET state='completed',phase='done',detail=?,finished=?,duration=?,last_error='' WHERE id=? AND state='running'",
+                        (detail,time.time(),duration,job["id"])).rowcount
+        if not count:
+            return
+        # Successful Kodi maintenance must remain completed even if a notice
+        # database record is malformed. Keep the notice for investigation.
+        c.execute("SAVEPOINT notice_completion")
+        try:
+            removed=resolve_linked_notices(c,job)
+            removed+=resolve_legacy_notices(c,cfg,job["source"])
+        except Exception:
+            c.execute("ROLLBACK TO notice_completion")
+            removed=0
+            log.exception("Job %s completed; notice resolution failed",job["id"])
+        finally:
+            c.execute("RELEASE notice_completion")
+    if removed:
+        log.info("Job %s resolved %s attention notice(s)",job["id"],removed)
+
 def worker():
     # A process-level lock protects against multiple server processes sharing /config.
     lockfile = open(ROOT / "worker.lock","a")
@@ -1054,6 +1222,12 @@ def worker():
         c.execute("UPDATE jobs SET state='cancelled',finished=?,detail='Stopped before restart; Kodi operation state unknown' WHERE state='running' AND stop_requested=1",(time.time(),))
         c.execute("UPDATE jobs SET state='failed',detail='Interrupted native clean; confirm Kodi state before manual retry',last_error='Interrupted native clean' WHERE state='running' AND phase='native_clean'")
         c.execute("UPDATE jobs SET state='queued',due=? WHERE state='running'", (time.time(),))
+        try:
+            removed=resolve_legacy_notices(c,config())
+            if removed:
+                log.info("Resolved %s legacy attention notice(s) from completed jobs",removed)
+        except Exception:
+            log.exception("Legacy notice resolution deferred")
     while True:
         try:
             cfg = config()
@@ -1085,8 +1259,7 @@ def worker():
                 log.info("Job %s started: source=%s action=%s library=%s attempt=%s",row["id"],row["source"],row["kind"],row["library"],row["attempts"]+1)
                 attempt_started=time.monotonic()
                 detail = process(row,cfg)
-                with db() as c:
-                    c.execute("UPDATE jobs SET state='completed',phase='done',detail=?,finished=?,duration=? WHERE id=?",(detail,time.time(),time.monotonic()-attempt_started,row["id"]))
+                complete_job(row,detail,time.monotonic()-attempt_started,cfg)
                 log.info("Job %s completed",row["id"])
             except DeferredAudio:
                 with db() as c:
@@ -1128,7 +1301,7 @@ def status():
                 if r["dismissed"] is not None:
                     state="dismissed"
             counts[state]=counts.get(state,0)+r["n"]
-        notices=[dict(r) for r in c.execute("SELECT * FROM notices ORDER BY created DESC LIMIT 200")]
+        notices=[{**dict(r),"display_media":json.loads(r["scope"]).get("base") or r["media"].rsplit(" #",1)[0]} for r in c.execute("SELECT source,media,kind,detail,created,scope FROM notices ORDER BY created DESC LIMIT 200")]
         barrier=[dict(r) for r in c.execute("SELECT id,detail FROM jobs WHERE phase='native_clean' AND state IN ('failed','cancelled','queued')")]
     cfg=config()
     return jsonify(jobs=rows,counts=counts,notices=notices,barrier=barrier,build_revision=BUILD_REVISION,configured=bool(cfg["kodi_url"] and cfg["notification_url"]),sources=list(cfg["sources"]))
